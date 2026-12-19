@@ -1,0 +1,5 @@
+aws_account_id      = "123456789012"
+backup_bucket_name  = "photovault-backup-123456789012-us-west-2"
+backup_bucket_arn   = "arn:aws:s3:::photovault-backup-123456789012-us-west-2"
+aws_region          = "us-east-1"
+backup_region       = "us-west-2"
