@@ -310,13 +310,15 @@ export class DynamoCatalog implements Catalog {
   private async rewriteListings(previous: Asset, next: Asset): Promise<void> {
     const oldRows = listingRows(previous);
     const newRows = listingRows(next);
+    // A transaction may touch each key only once, so rows that are about to be re-put must not also be deleted.
+    const keptKeys = new Set(newRows.map((row) => String(row.sk)));
     const oldMember = duplicateMemberItem(previous);
     const newMember = duplicateMemberItem(next);
     await this.doc.send(
       new TransactWriteCommand({
         TransactItems: [
           { Put: { TableName: this.tableName, Item: assetMetaItem(next) } },
-          ...oldRows.map((row) => ({
+          ...oldRows.filter((row) => !keptKeys.has(String(row.sk))).map((row) => ({
             Delete: { TableName: this.tableName, Key: { pk: row.pk, sk: row.sk } },
           })),
           ...newRows.map((Item) => ({ Put: { TableName: this.tableName, Item } })),

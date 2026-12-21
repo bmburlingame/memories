@@ -1,48 +1,42 @@
-import { useEffect } from "react";
-import { NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
-import { shareInboxCount } from "./queue";
+import { Navigate, NavLink, Route, Routes } from "react-router-dom";
+import { AlbumsGlyph, DuplicatesGlyph, HeartGlyph, SearchGlyph, TimelineGlyph, TrashGlyph } from "./components/Glyphs";
+import { AlbumsPage } from "./pages/AlbumsPage";
+import { DuplicatesPage } from "./pages/DuplicatesPage";
+import { FavoritesPage } from "./pages/FavoritesPage";
+import { SearchPage } from "./pages/SearchPage";
 import { TimelinePage } from "./pages/TimelinePage";
-import { UploadPage } from "./pages/UploadPage";
 import { TrashPage } from "./pages/TrashPage";
 
 export function Shell() {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const uploadActive = location.pathname.startsWith("/upload");
-
-  useEffect(() => {
-    shareInboxCount().then((count) => {
-      if (count > 0) navigate("/upload?from=share", { replace: true });
-    }).catch(() => undefined);
-  }, [navigate]);
-
   return (
     <div className="app-shell">
-      <nav className="rail">
+      <nav className="rail" aria-label="Primary">
         <p className="brand">Photo Vault</p>
-        <NavLink to="/" end>Timeline</NavLink>
-        <NavLink to="/upload">Upload</NavLink>
-        <NavLink to="/trash">Trash</NavLink>
+        <NavLink to="/" end><TimelineGlyph /> Timeline</NavLink>
+        <NavLink to="/albums"><AlbumsGlyph /> Albums</NavLink>
+        <NavLink to="/search"><SearchGlyph /> Search</NavLink>
+        <NavLink to="/favorites"><HeartGlyph /> Favorites</NavLink>
+        <p className="rail-heading">Review</p>
+        <NavLink to="/duplicates"><DuplicatesGlyph /> Duplicates</NavLink>
+        <NavLink to="/trash"><TrashGlyph /> Trash</NavLink>
       </nav>
       <main className="main">
         <Routes>
           <Route path="/" element={<TimelinePage />} />
-          <Route path="/upload" element={<UploadPage />} />
+          <Route path="/albums" element={<AlbumsPage />} />
+          <Route path="/albums/:id" element={<AlbumsPage />} />
+          <Route path="/search" element={<SearchPage />} />
+          <Route path="/favorites" element={<FavoritesPage />} />
+          <Route path="/duplicates" element={<DuplicatesPage />} />
           <Route path="/trash" element={<TrashPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
       <nav className="bottom-bar" aria-label="Primary">
-        <NavLink to="/" end className="tab-item">
-          <span className="tab-glyph timeline-glyph" aria-hidden="true" />
-          Timeline
-        </NavLink>
-        <NavLink to="/upload" className={`tab-fab ${uploadActive ? "active" : ""}`} aria-label="Upload">
-          +
-        </NavLink>
-        <NavLink to="/trash" className="tab-item">
-          <span className="tab-glyph trash-glyph" aria-hidden="true" />
-          Trash
-        </NavLink>
+        <NavLink to="/" end className="tab-item"><TimelineGlyph />Timeline</NavLink>
+        <NavLink to="/albums" className="tab-item"><AlbumsGlyph />Albums</NavLink>
+        <NavLink to="/search" className="tab-item"><SearchGlyph />Search</NavLink>
+        <NavLink to="/favorites" className="tab-item"><HeartGlyph />Favorites</NavLink>
       </nav>
     </div>
   );

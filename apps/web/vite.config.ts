@@ -23,26 +23,9 @@ export default defineConfig({
           { src: "/icon-192.png", sizes: "192x192", type: "image/png" },
           { src: "/icon-512.png", sizes: "512x512", type: "image/png" },
         ],
-        share_target: {
-          action: "/share-target",
-          method: "POST",
-          enctype: "multipart/form-data",
-          params: {
-            title: "title",
-            text: "text",
-            files: [
-              {
-                name: "media",
-                accept: ["image/*", "video/*"],
-              },
-            ],
-          },
-        },
       },
       workbox: {
-        importScripts: ["share-target-sw.js"],
         navigateFallback: "/index.html",
-        navigateFallbackDenylist: [/^\/share-target/],
         runtimeCaching: [
           {
             urlPattern: ({ url }) => url.pathname.startsWith("/derived/") && url.pathname.endsWith("thumb.webp"),
@@ -64,7 +47,7 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/api": "http://localhost:8787",
+      "/api": process.env.VAULT_API_URL ?? "http://localhost:8787",
     },
   },
 });

@@ -95,4 +95,50 @@ describe("duplicate detection", () => {
     expect(group.status).toBe(200);
     expect((group.body as { duplicates: { id: string }[] }).duplicates.map((item) => item.id)).toContain(second.assetId);
   });
+
+  const post = (vault: VaultApp, id: string, action: "delete" | "restore") =>
+    vault.handle({ method: "POST", path: `/api/assets/${id}/${action}`, query: {}, body: {} });
+
+  it("puts a restored copy back into its group", async () => {
+    const { vault, catalog } = app();
+    const main = await upload(vault, "IMG_1.HEIC");
+    const copy = await upload(vault, "IMG_1-copy.HEIC");
+    await post(vault, copy.assetId, "delete");
+    expect((await catalog.getAsset(main.assetId))?.hasDuplicates).toBe(false);
+
+    await post(vault, copy.assetId, "restore");
+    expect(await catalog.getAsset(main.assetId)).toMatchObject({ hasDuplicates: true, duplicateCount: 1 });
+    expect((await catalog.getAsset(copy.assetId))?.duplicateOf).toBe(main.assetId);
+  });
+
+  it("shows a restored copy on the timeline when its main photo is still in Trash", async () => {
+    const { vault, catalog } = app();
+    const main = await upload(vault, "IMG_1.HEIC");
+    const copy = await upload(vault, "IMG_1-copy.HEIC");
+    await post(vault, copy.assetId, "delete");
+    await post(vault, main.assetId, "delete");
+
+    await post(vault, copy.assetId, "restore");
+    expect(await catalog.getAsset(copy.assetId)).toMatchObject({ duplicateOf: null, hiddenFromLibrary: false, deletedAt: null });
+
+    await post(vault, main.assetId, "restore");
+    expect(await catalog.getAsset(main.assetId)).toMatchObject({ duplicateOf: null, hasDuplicates: true, duplicateCount: 1 });
+    expect((await catalog.getAsset(copy.assetId))?.duplicateOf).toBe(main.assetId);
+  });
+
+  it("makes a restored main photo lead the group again after a copy was promoted", async () => {
+    const { vault, catalog } = app();
+    const main = await upload(vault, "IMG_1.HEIC");
+    const second = await upload(vault, "IMG_2.HEIC");
+    const third = await upload(vault, "IMG_3.HEIC");
+    await post(vault, main.assetId, "delete");
+    const copies = await Promise.all([second, third].map((item) => catalog.getAsset(item.assetId)));
+    expect(copies.filter((item) => item?.duplicateOf === null)).toHaveLength(1);
+
+    await post(vault, main.assetId, "restore");
+    expect(await catalog.getAsset(main.assetId)).toMatchObject({ duplicateOf: null, duplicateCount: 2 });
+    for (const id of [second.assetId, third.assetId]) {
+      expect(await catalog.getAsset(id)).toMatchObject({ duplicateOf: main.assetId, hiddenFromLibrary: true });
+    }
+  });
 });

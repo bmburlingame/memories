@@ -1,4 +1,4 @@
-import type { AssetView, TimelinePage } from "@photovault/shared";
+import type { AssetView, Folder, TimelinePage } from "@photovault/shared";
 import { config } from "./config";
 import { getToken } from "./auth";
 
@@ -18,6 +18,15 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return body as T;
 }
 
+export interface DuplicateGroup {
+  canonical: AssetView;
+  duplicates: AssetView[];
+  hasDuplicates: boolean;
+  duplicateCount: number;
+}
+
+const ALBUMS_UNAVAILABLE = "Albums are unavailable until the vault API is updated.";
+
 export const api = {
   checkHash: (sha256: string) => request<{ exists: boolean; assetId?: string }>("/uploads/check-hash", { method: "POST", body: JSON.stringify({ sha256 }) }),
   startUpload: (payload: { sha256: string; fileName: string; contentType: string; byteSize: number }) =>
@@ -36,6 +45,27 @@ export const api = {
   getAsset: (id: string) => request<{ asset: AssetView }>(`/assets/${id}`),
   deleteAsset: (id: string) => request<{ asset: AssetView }>(`/assets/${id}/delete`, { method: "POST", body: "{}" }),
   restoreAsset: (id: string) => request<{ asset: AssetView }>(`/assets/${id}/restore`, { method: "POST", body: "{}" }),
+  duplicates: (id: string) => request<DuplicateGroup>(`/assets/${id}/duplicates`),
+  setFavorite: async (id: string, favorite: boolean) => {
+    const body = await request<{ asset?: AssetView }>(`/assets/${id}/favorite`, { method: "POST", body: JSON.stringify({ favorite }) });
+    if (!body.asset) throw new Error("Favorites are unavailable until the vault API is updated.");
+    return { asset: body.asset };
+  },
+  listFolders: async () => {
+    const body = await request<{ folders?: Folder[] }>("/folders");
+    if (!Array.isArray(body.folders)) throw new Error(ALBUMS_UNAVAILABLE);
+    return { folders: body.folders };
+  },
+  createFolder: async (name: string) => {
+    const body = await request<{ folder?: Folder }>("/folders", { method: "POST", body: JSON.stringify({ name }) });
+    if (!body.folder?.id) throw new Error(ALBUMS_UNAVAILABLE);
+    return { folder: body.folder };
+  },
+  setFolder: async (id: string, folderId: string) => {
+    const body = await request<{ asset?: AssetView }>(`/assets/${id}/folder`, { method: "POST", body: JSON.stringify({ folderId }) });
+    if (!body.asset) throw new Error(ALBUMS_UNAVAILABLE);
+    return { asset: body.asset };
+  },
   trash: (cursor?: string) => request<TimelinePage>(`/trash${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
   mediaCookies: () => request<{ ok: boolean }>("/session/media-cookies", { method: "POST", body: "{}" }),
   logout: () => request<{ ok: boolean }>("/session/logout", { method: "POST", body: "{}" }),

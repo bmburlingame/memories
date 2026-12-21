@@ -1,18 +1,20 @@
 # Photo Vault
 
-Private photo and video vault. Phase 1 includes an installable web app and a React Native app: sign in, upload, browse a date-sorted timeline, view an item, and move items to Trash without destroying originals.
+Private photo and video vault. Phase 1 includes an installable web app and a React Native app: sign in, upload from the phone, browse a date-sorted timeline, view an item, and move items to Trash without destroying originals.
 
 The web app stays at https://dbiyqheqrj3oo.cloudfront.net. The mobile app talks to the same API and Cognito account.
 
 ## What Phase 1 includes
 
 - Single user, Cognito email and password, self-registration off, no app MFA
-- Timeline, full-screen viewer, upload queue, trash
+- Timeline, albums, search, favorites, and full-screen viewer on web and mobile
+- Upload from the mobile app
+- Trash and duplicate review on the web app
 - Soft delete only. Originals stay in S3. There is no permanent-delete control
 - Processing placeholders on the timeline until a thumbnail exists
 - Uploads are scanned for labels, objects, and text. Local review uses a labeled development scan; deployed processing uses Amazon Rekognition
 - Exact and near-duplicate uploads are stored, linked to a canonical image, and hidden from the timeline
-- Folders UI, themes, sharing, and multi-user chooser UI are out of scope. Every asset is `folderId=UNFILED`
+- Themes, sharing, and multi-user chooser UI are out of scope. Assets start as `folderId=UNFILED` until added to an album
 
 ## Mobile app
 
@@ -56,33 +58,9 @@ scripts/           AWS login, user creation, Terraform validate
 tests/             Duplicate, trash, timeline, IAM policy tests
 ```
 
-## Upload from Google Photos on your phone
+## Uploading
 
-The Upload page still has **Add photos and videos** for files already on the device.
-
-**Android:** install Photo Vault, open Google Photos, select items, tap Share, and choose Photo Vault. The share sheet delivers the files into the same upload queue (waiting, uploading, saved, duplicate, failed/retry).
-
-**iPhone:** the system file picker does not show the Google Photos library, and the share-target path is not reliable. Tap **Google Photos** on the Upload page, pick items in Google Photos, and Photo Vault downloads those items into the same queue. After AWS deploy, files larger than about 5.5 MB cannot come through that download path because of the API response limit. For large videos, share them from the Google Photos app on Android, or upload the original file.
-
-### One-time Google Cloud setup
-
-The in-app button needs a browser OAuth client. Local file upload and Android sharing work without it. If `VITE_GOOGLE_PHOTOS_CLIENT_ID` is missing, the button stays visible and says setup is not configured yet.
-
-1. In [Google Cloud Console](https://console.cloud.google.com/), create or select a project.
-2. Enable **Photos Picker API**. Do not use the deprecated Library API for listing the whole library. The similarly named “Google Picker API” is a different product.
-3. Configure the OAuth consent screen. Add the scope `https://www.googleapis.com/auth/photospicker.mediaitems.readonly`.
-4. Create an OAuth client of type **Web application**.
-5. Add Authorized JavaScript origins:
-   - `http://localhost:5173`
-   - `http://localhost:5174`
-   - the future CloudFront origin, for example `https://dxxxxx.cloudfront.net`
-6. Add Authorized redirect URIs for the phone OAuth fallback:
-   - `http://localhost:5173/upload`
-   - `http://localhost:5174/upload`
-   - `https://dxxxxx.cloudfront.net/upload`
-7. Copy the client ID into `apps/web/.env.local` as `VITE_GOOGLE_PHOTOS_CLIENT_ID=...` and restart the web app. See `.env.example`.
-
-App sign-in MFA stays off. This Google consent is only for picking Photos items.
+Upload from the mobile app. The web app has no Upload page. The earlier web upload, Google Photos picker, and Android share-target modules are still in `apps/web/src` with their tests, but nothing in the web app uses them.
 
 ## AWS deploy
 

@@ -3,7 +3,6 @@ import { useNavigate } from "react-router-dom";
 import { signIn } from "../auth";
 import { api } from "../api";
 import { config } from "../config";
-import { shareInboxCount } from "../queue";
 
 export function SignInPage() {
   const navigate = useNavigate();
@@ -19,8 +18,7 @@ export function SignInPage() {
     try {
       await signIn(email, password);
       await api.mediaCookies().catch(() => undefined);
-      const pendingShare = await shareInboxCount().catch(() => 0);
-      navigate(pendingShare > 0 ? "/upload?from=share" : "/", { replace: true });
+      navigate("/", { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sign-in failed");
     } finally {
@@ -42,7 +40,7 @@ export function SignInPage() {
           Password
           <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
         </label>
-        {error && <p style={{ color: "var(--danger)" }}>{error}</p>}
+        {error && <p className="error-copy">{error}</p>}
         <button className="primary" disabled={busy} type="submit">{busy ? "Signing in…" : "Sign in"}</button>
       </form>
     </div>

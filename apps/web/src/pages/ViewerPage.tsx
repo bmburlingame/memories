@@ -1,7 +1,16 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import type { AssetView, ScanResult } from "@photovault/shared";
+import type { AssetView, ScanLabel } from "@photovault/shared";
 import { api } from "../api";
+import { AlbumsGlyph, BackGlyph, CloseGlyph, ForwardGlyph, HeartGlyph, InfoGlyph, MoreGlyph, RestoreGlyph, ShareGlyph, TrashGlyph } from "../components/Glyphs";
+import { Sheet } from "../components/Sheet";
+import { AssetImage } from "../components/Tiles";
+import { saveAssetToDevice, shareAsset } from "../device-files";
+import { dayLabel, errorMessage, formatBytes, mediaUrl, placeholderLabel } from "../format";
+import { loadAllAssets, loadAllTrash } from "../library";
+import { useVault } from "../vault";
+
+const SCAN_POLL_MS = 2500;
 
 function backupLabel(status: AssetView["backupStatus"]) {
   if (status === "replicated") return "Replicated to Deep Archive";
@@ -20,132 +29,298 @@ function takenLabel(asset: AssetView) {
 function scanStatusLabel(asset: AssetView) {
   const status = asset.scan?.status ?? asset.enrichStatus;
   if (status === "ready") return asset.scan?.source === "local-dev" ? "Local development scan complete" : "Scan complete";
-  if (status === "failed") return "Scan failed";
+  if (status === "failed") return `Scan failed${asset.scan?.error ? ` · ${asset.scan.error}` : ""}`;
   if (status === "skipped" || status === "disabled") return "Not scanned yet";
   return "Scan pending";
 }
 
-function ScanInfo({ scan }: { scan: ScanResult | null | undefined }) {
-  if (!scan || scan.status === "pending" || scan.status === "disabled" || scan.status === "skipped") {
-    return <p className="muted">{scanStatusLabel({ scan, enrichStatus: scan?.status ?? "pending" } as AssetView)}</p>;
+const withConfidence = (name: string, confidence: number) => `${name} (${Math.round(confidence)}%)`;
+const labelList = (labels: ScanLabel[]) => labels.map((item) => withConfidence(item.name, item.confidence)).join(", ") || "None";
+
+function InfoSheet({ asset, onClose }: { asset: AssetView; onClose: () => void }) {
+  const rows: [string, ReactNode][] = [
+    ["Date taken", takenLabel(asset)],
+    ["Uploaded", new Date(asset.uploadedAt).toLocaleString()],
+    ["File", asset.fileName],
+    ["File size", formatBytes(asset.byteSize)],
+    ["Dimensions", asset.width && asset.height ? `${asset.width} × ${asset.height}` : "Unknown"],
+  ];
+  if (asset.gps) rows.push(["Location", `${asset.gps.lat.toFixed(5)}, ${asset.gps.lon.toFixed(5)}`]);
+  rows.push(["Backup", backupLabel(asset.backupStatus)], ["AI scan", scanStatusLabel(asset)]);
+  if (asset.scan?.status === "ready") {
+    rows.push(
+      ["Labels", labelList(asset.scan.labels)],
+      ["Objects", labelList(asset.scan.objects)],
+      ["Text", asset.scan.text.map((item) => withConfidence(item.text, item.confidence)).join(", ") || "None"],
+    );
   }
-  if (scan.status === "failed") {
-    return <p className="error-copy">Scan failed{scan.error ? ` · ${scan.error}` : ""}</p>;
-  }
+  if (asset.hasDuplicates) rows.push(["Duplicates", `${asset.duplicateCount} extra ${asset.duplicateCount === 1 ? "copy" : "copies"} stored`]);
   return (
-    <div className="scan-block">
-      {scan.note ? <p className="muted">{scan.note}</p> : null}
-      <p><strong>Labels</strong> {scan.labels.length ? scan.labels.map((item) => `${item.name} (${Math.round(item.confidence)}%)`).join(", ") : "None"}</p>
-      <p><strong>Objects</strong> {scan.objects.length ? scan.objects.map((item) => `${item.name} (${Math.round(item.confidence)}%)`).join(", ") : "None"}</p>
-      <p><strong>Text</strong> {scan.text.length ? scan.text.map((item) => `${item.text} (${Math.round(item.confidence)}%)`).join(", ") : "None"}</p>
-    </div>
+    <Sheet title="Info" onClose={onClose}>
+      <dl className="info-list">
+        {rows.map(([term, value]) => <div key={term}><dt>{term}</dt><dd>{value}</dd></div>)}
+      </dl>
+      {asset.scan?.note ? <p className="muted">{asset.scan.note}</p> : null}
+      <button className="primary" type="button" onClick={onClose}>Close</button>
+    </Sheet>
   );
 }
 
-export function ViewerPage({ onMovedToTrash }: { onMovedToTrash: (id: string) => void }) {
-  const { id } = useParams();
-  const navigate = useNavigate();
-  const [asset, setAsset] = useState<AssetView | null>(null);
-  const [neighbors, setNeighbors] = useState<AssetView[]>([]);
-  const [touchX, setTouchX] = useState<number | null>(null);
-  const [infoOpen, setInfoOpen] = useState(false);
+/** True when a click landed on the empty area around a photo that is fitted inside its element. */
+function isOutsidePhoto(image: HTMLImageElement, x: number, y: number) {
+  if (!image.naturalWidth || !image.naturalHeight) return false;
+  const box = image.getBoundingClientRect();
+  const scale = Math.min(box.width / image.naturalWidth, box.height / image.naturalHeight);
+  return Math.abs(x - (box.left + box.width / 2)) > (image.naturalWidth * scale) / 2
+    || Math.abs(y - (box.top + box.height / 2)) > (image.naturalHeight * scale) / 2;
+}
 
-  async function load(assetId: string) {
-    const detail = await api.getAsset(assetId);
-    setAsset(detail.asset);
-    const page = await api.listAssets(new URLSearchParams({ sort: "captured", order: "desc" }));
-    setNeighbors(page.items);
-  }
+function Tool({ label, danger, disabled, onClick, children }: { label: string; danger?: boolean; disabled?: boolean; onClick: () => void; children: ReactNode }) {
+  return (
+    <button type="button" className={`viewer-tool ${danger ? "danger-tool" : ""}`} disabled={disabled} onClick={onClick}>
+      {children}
+      {label}
+    </button>
+  );
+}
+
+export function ViewerPage() {
+  const { id = "" } = useParams();
+  const navigate = useNavigate();
+  const vault = useVault();
+  const [asset, setAsset] = useState<AssetView | null>(null);
+  const [neighbors, setNeighbors] = useState<AssetView[]>(vault.viewerItems);
+  const [error, setError] = useState("");
+  const [sheet, setSheet] = useState<"info" | "more" | null>(null);
+  const [zoomed, setZoomed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const touchX = useRef<number | null>(null);
+  const activeThumb = useRef<HTMLButtonElement>(null);
+  const closeSheet = useCallback(() => setSheet(null), []);
 
   useEffect(() => {
-    if (id) load(id).catch(() => undefined);
+    let cancelled = false;
+    setZoomed(false);
+    setError("");
+    api.getAsset(id)
+      .then((detail) => {
+        if (!cancelled) setAsset(detail.asset);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err, "Could not open this item"));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [id]);
 
+  // Opened directly by URL: there is no originating list, so load the matching one.
+  const inTrash = Boolean(asset?.deletedAt);
+  const needsNeighbors = Boolean(asset) && !neighbors.length;
   useEffect(() => {
-    if (!asset || asset.enrichStatus === "ready" || asset.enrichStatus === "failed" || asset.scan?.status === "ready") return;
+    if (!needsNeighbors) return;
+    (inTrash ? loadAllTrash() : loadAllAssets()).then(setNeighbors).catch(() => undefined);
+  }, [needsNeighbors, inTrash]);
+
+  const scanStatus = asset?.scan?.status ?? asset?.enrichStatus;
+  const waiting = asset?.id === id && (asset.status === "processing" || scanStatus === "pending");
+  useEffect(() => {
+    if (!waiting) return;
+    let cancelled = false;
     const timer = window.setInterval(() => {
-      if (id) load(id).catch(() => undefined);
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [asset, id]);
+      api.getAsset(id).then((detail) => {
+        if (!cancelled) setAsset(detail.asset);
+      }).catch(() => undefined);
+    }, SCAN_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [waiting, id]);
 
-  const index = neighbors.findIndex((item) => item.id === asset?.id);
-  function go(delta: number) {
-    const next = neighbors[index + delta];
-    if (next) navigate(`/viewer/${next.id}`);
+  const index = neighbors.findIndex((item) => item.id === id);
+  const previous = index > 0 ? neighbors[index - 1] : undefined;
+  const next = index >= 0 ? neighbors[index + 1] : undefined;
+  // Replacing keeps Back pointing at the page the viewer was opened from.
+  const show = (item?: AssetView) => item && navigate(`/viewer/${item.id}`, { replace: true });
+
+  useEffect(() => {
+    activeThumb.current?.scrollIntoView({ block: "nearest", inline: "center" });
+  }, [index, neighbors.length]);
+
+  function close() {
+    if ((window.history.state as { idx?: number } | null)?.idx) navigate(-1);
+    else navigate(inTrash ? "/trash" : "/", { replace: true });
   }
 
-  async function onDelete() {
-    if (!asset) return;
-    await api.deleteAsset(asset.id);
-    onMovedToTrash(asset.id);
-    navigate("/");
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (document.querySelector(".sheet")) return;
+      if (event.key === "Escape") close();
+      if (event.target instanceof HTMLVideoElement) return;
+      if (event.key === "ArrowLeft") show(previous);
+      if (event.key === "ArrowRight") show(next);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  async function run(action: () => Promise<void>, fallback: string) {
+    setBusy(true);
+    try {
+      await action();
+    } catch (err) {
+      vault.notify(errorMessage(err, fallback));
+    } finally {
+      setBusy(false);
+    }
   }
 
-  if (!asset) return <div className="viewer"><p style={{ padding: 24 }}>Loading…</p></div>;
+  if (!asset || asset.id !== id) {
+    return (
+      <div className="viewer">
+        <header>
+          <button className="viewer-circle" type="button" aria-label="Back" onClick={close}><BackGlyph /></button>
+          <button className="viewer-circle" type="button" aria-label="Close" title="Close (Esc)" onClick={close}><CloseGlyph /></button>
+        </header>
+        <div className="stage">{error ? <p>{error}</p> : <span className="spinner" role="status" aria-label="Loading" />}</div>
+      </div>
+    );
+  }
 
-  const preview = asset.previewUrl ?? asset.signedPreviewUrl;
-  const proxy = asset.proxyUrl ?? asset.signedProxyUrl;
-  const poster = asset.posterUrl ?? asset.signedPosterUrl;
+  const still = mediaUrl(asset, "preview") ?? mediaUrl(asset, "poster");
+  const proxy = mediaUrl(asset, "proxy");
+
+  const toggleFavorite = () => run(async () => {
+    const result = await api.setFavorite(asset.id, !asset.favorite);
+    setAsset({ ...asset, favorite: result.asset.favorite });
+    vault.changed();
+  }, "Could not update favorite");
 
   return (
-    <div
-      className="viewer"
-      onTouchStart={(event) => setTouchX(event.changedTouches[0].clientX)}
-      onTouchEnd={(event) => {
-        if (touchX == null) return;
-        const dx = event.changedTouches[0].clientX - touchX;
-        if (dx > 40) go(-1);
-        if (dx < -40) go(1);
-      }}
-    >
+    <div className="viewer">
       <header>
-        <button className="ghost" onClick={() => navigate(-1)}>Back</button>
-        <div>
-          <div>Taken {new Date(asset.capturedAt).toLocaleString()}</div>
+        <button className="viewer-circle" type="button" aria-label="Back" onClick={close}><BackGlyph /></button>
+        <div className="viewer-heading">
+          <strong>{dayLabel(asset.capturedAt)}</strong>
+          <span>{new Date(asset.capturedAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}{inTrash ? " · In Trash" : ""}</span>
         </div>
-        <button className="ghost" onClick={() => setInfoOpen((open) => !open)} aria-pressed={infoOpen}>Info</button>
+        <div className="viewer-actions">
+          <button className="viewer-circle" type="button" aria-label="More" onClick={() => setSheet("more")}><MoreGlyph /></button>
+          <button className="viewer-circle" type="button" aria-label="Close" title="Close (Esc)" onClick={close}><CloseGlyph /></button>
+        </div>
       </header>
-      <div className="stage">
+      <div
+        className={`stage ${zoomed ? "zoomed" : ""}`}
+        onClick={(event) => {
+          const { target } = event;
+          const onEmptyArea = target === event.currentTarget
+            || (target instanceof HTMLImageElement && isOutsidePhoto(target, event.clientX, event.clientY));
+          if (onEmptyArea && !zoomed) close();
+        }}
+        onTouchStart={(event) => {
+          touchX.current = event.touches.length === 1 && !zoomed ? event.touches[0].clientX : null;
+        }}
+        onTouchEnd={(event) => {
+          // Ignore swipes while the page is pinch-zoomed; those are pans.
+          if (touchX.current == null || (window.visualViewport?.scale ?? 1) > 1.01) return;
+          const dx = event.changedTouches[0].clientX - touchX.current;
+          touchX.current = null;
+          if (dx > 40) show(previous);
+          if (dx < -40) show(next);
+        }}
+      >
         {asset.type === "video" && proxy ? (
-          <video src={proxy} poster={poster ?? undefined} controls playsInline />
-        ) : preview ? (
-          <img src={preview} alt={asset.fileName} />
+          <video key={asset.id} src={proxy} poster={mediaUrl(asset, "poster") ?? undefined} controls playsInline />
+        ) : still ? (
+          <img key={asset.id} src={still} alt={asset.fileName} onDoubleClick={() => setZoomed((value) => !value)} />
         ) : (
-          <div className="tile" style={{ width: 280 }} />
+          <p className="stage-note">{placeholderLabel(asset)}</p>
+        )}
+        {previous ? <button className="viewer-circle stage-arrow left" type="button" aria-label="Previous" onClick={() => show(previous)}><BackGlyph /></button> : null}
+        {next ? <button className="viewer-circle stage-arrow right" type="button" aria-label="Next" onClick={() => show(next)}><ForwardGlyph /></button> : null}
+      </div>
+      <div className="viewer-strip-wrap">
+        <div className="viewer-strip">
+          {neighbors.map((item) => (
+            <button
+              key={item.id}
+              ref={item.id === id ? activeThumb : undefined}
+              type="button"
+              className={item.id === id ? "active" : ""}
+              aria-label={item.fileName}
+              aria-current={item.id === id}
+              onClick={() => show(item)}
+            >
+              <AssetImage item={item} label={false} />
+            </button>
+          ))}
+        </div>
+        <p className="viewer-hint touch-hint">Swipe for next, pinch to zoom</p>
+        <p className="viewer-hint pointer-hint">Arrow keys for next, double-click to zoom, Esc to close</p>
+      </div>
+      <div className="viewer-toolbar" role="toolbar" aria-label="Photo actions">
+        {inTrash ? (
+          <Tool
+            label="Restore"
+            disabled={busy}
+            onClick={() => run(async () => {
+              await api.restoreAsset(asset.id);
+              vault.notify("Restored");
+              vault.changed();
+              close();
+            }, "Could not restore")}
+          >
+            <RestoreGlyph />
+          </Tool>
+        ) : (
+          <>
+            <Tool label={asset.favorite ? "Favorited" : "Favorite"} disabled={busy} onClick={toggleFavorite}><HeartGlyph filled={asset.favorite} /></Tool>
+            <Tool label="Album" onClick={() => vault.addToAlbum([asset.id])}><AlbumsGlyph /></Tool>
+          </>
+        )}
+        <Tool
+          label="Share"
+          disabled={busy}
+          onClick={() => run(async () => {
+            const message = await shareAsset(asset);
+            if (message) vault.notify(message);
+          }, "Could not share")}
+        >
+          <ShareGlyph />
+        </Tool>
+        <Tool label="Info" onClick={() => setSheet("info")}><InfoGlyph /></Tool>
+        {inTrash ? null : (
+          <Tool
+            label="Delete"
+            danger
+            disabled={busy}
+            onClick={() => run(async () => {
+              await vault.moveToTrash([asset.id]);
+              close();
+            }, "Could not delete")}
+          >
+            <TrashGlyph />
+          </Tool>
         )}
       </div>
-      {infoOpen ? (
-        <div className="info">
-          <h2>Info</h2>
-          <dl>
-            <dt>Taken</dt><dd>{takenLabel(asset)}</dd>
-            <dt>Uploaded</dt><dd>{new Date(asset.uploadedAt).toLocaleString()}</dd>
-            <dt>Folder</dt><dd>Unfiled</dd>
-            <dt>File</dt><dd>{asset.fileName} · {asset.byteSize >= 1024 * 1024 ? `${(asset.byteSize / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(asset.byteSize / 1024))} KB`}</dd>
-            <dt>Backup</dt><dd>{backupLabel(asset.backupStatus)}. Deep Archive copies are not instantly viewable.</dd>
-            <dt>AI scan</dt><dd>{scanStatusLabel(asset)}</dd>
-            {asset.hasDuplicates ? <><dt>Duplicates</dt><dd>{asset.duplicateCount} extra {asset.duplicateCount === 1 ? "copy" : "copies"} stored</dd></> : null}
-          </dl>
-          <ScanInfo scan={asset.scan} />
-          <div className="chips">
-            <button className="ghost" onClick={() => go(-1)}>Previous</button>
-            <button className="ghost" onClick={() => go(1)}>Next</button>
-            {asset.originalUrl && <a className="primary" href={asset.originalUrl}>Download original</a>}
-            <button className="danger" onClick={() => onDelete()}>Delete</button>
-          </div>
-        </div>
-      ) : (
-        <div className="info">
-          <div className="chips">
-            <button className="ghost" onClick={() => go(-1)}>Previous</button>
-            <button className="ghost" onClick={() => go(1)}>Next</button>
-            <button className="ghost" onClick={() => setInfoOpen(true)}>Info</button>
-            {asset.originalUrl && <a className="primary" href={asset.originalUrl}>Download original</a>}
-            <button className="danger" onClick={() => onDelete()}>Delete</button>
-          </div>
-        </div>
-      )}
+      {sheet === "info" ? <InfoSheet asset={asset} onClose={closeSheet} /> : null}
+      {sheet === "more" ? (
+        <Sheet title={asset.type === "video" ? "Video" : "Photo"} onClose={closeSheet}>
+          <button
+            className="sheet-row"
+            type="button"
+            onClick={() => {
+              setSheet(null);
+              run(() => saveAssetToDevice(asset.id), "Could not save");
+            }}
+          >
+            Save to this device
+          </button>
+          <button className="sheet-row" type="button" onClick={() => setSheet("info")}>Info</button>
+          <button className="primary" type="button" onClick={closeSheet}>Close</button>
+        </Sheet>
+      ) : null}
     </div>
   );
 }

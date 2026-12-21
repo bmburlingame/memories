@@ -16,7 +16,7 @@ import {
 import type { Catalog } from "./catalog.js";
 import { newAsset } from "./catalog.js";
 import { cookieHeaders, clearCookieHeaders, signMediaCookies, type SignedCookieSet } from "./cookies.js";
-import { attachExactDuplicate, promoteDuplicateIfNeeded } from "./duplicates.js";
+import { attachExactDuplicate, promoteDuplicateIfNeeded, rejoinDuplicateGroup } from "./duplicates.js";
 import { partCount, type CompletedPart, type ObjectStore } from "./s3.js";
 
 export interface AppConfig {
@@ -273,7 +273,7 @@ export class VaultApp {
   private async restoreAsset(id: string): Promise<HttpResponse> {
     const asset = await this.catalog.restore(id);
     if (!asset) return { status: 404, body: { error: "not found" } };
-    return { status: 200, body: { asset: this.toView(asset) } };
+    return { status: 200, body: { asset: this.toView(await rejoinDuplicateGroup(this.catalog, asset)) } };
   }
 
   private async setFavorite(id: string, body: unknown): Promise<HttpResponse> {
