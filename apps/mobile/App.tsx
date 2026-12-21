@@ -5,6 +5,7 @@ import { useVideoPlayer, VideoView } from "expo-video";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Image,
   KeyboardAvoidingView,
@@ -17,6 +18,7 @@ import {
   Text,
   TextInput,
   View,
+  type ScrollViewInstance,
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { api, setUnauthorizedHandler } from "./src/api";
@@ -200,6 +202,17 @@ async function loadVaultFileNames() {
 function deviceAssetInVault(asset: DeviceAsset, vaultNames: Set<string>) {
   const name = asset.filename?.trim().toLowerCase();
   return Boolean(name && vaultNames.has(name));
+}
+
+function confirmDelete(count: number, noun: string, onConfirm: () => void) {
+  Alert.alert(
+    count === 1 ? `Delete this ${noun}?` : `Delete ${count} items?`,
+    `${count === 1 ? "It" : "They"} will move to Trash. You can restore ${count === 1 ? "it" : "them"} from Trash on the web app.`,
+    [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: onConfirm },
+    ],
+  );
 }
 
 function VideoStage({ uri }: { uri: string }) {
@@ -590,6 +603,8 @@ function RootApp() {
   const [signedIn, setSignedIn] = useState(false);
   const [tab, setTab] = useState<Tab>("timeline");
   const [viewerId, setViewerId] = useState<string | null>(null);
+  // Outlives viewerId so the sheet keeps its content while it slides away.
+  const [viewerContentId, setViewerContentId] = useState<string | null>(null);
   const [queue, setQueue] = useState<UploadItem[]>([]);
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -612,6 +627,16 @@ function RootApp() {
       setReady(true);
     });
     return () => setUnauthorizedHandler(null);
+  }, []);
+
+  const openViewer = useCallback((id: string) => {
+    setViewerContentId(id);
+    setViewerId(id);
+  }, []);
+
+  const closeViewer = useCallback(() => {
+    setAlbumPickerIds(null);
+    setViewerId(null);
   }, []);
 
   const changeGrouping = useCallback((next: TimelineGrouping) => {
@@ -645,7 +670,6 @@ function RootApp() {
     for (const id of ids) await api.deleteAsset(id);
     setToast({ ids, message: ids.length === 1 ? "Moved to Trash" : `${ids.length} items moved to Trash` });
     cancelSelect();
-    setViewerId(null);
     setLibraryTick((value) => value + 1);
   }
 
@@ -681,35 +705,6 @@ function RootApp() {
     return <SignInScreen onSignedIn={() => setSignedIn(true)} />;
   }
 
-  if (viewerId) {
-    return (
-      <ViewerScreen
-        id={viewerId}
-        onBack={() => setViewerId(null)}
-        onOpen={setViewerId}
-        onAddToAlbum={(id) => setAlbumPickerIds([id])}
-        onDeleted={(id) => {
-          setToast({ ids: [id], message: "Moved to Trash" });
-          setViewerId(null);
-          setLibraryTick((value) => value + 1);
-        }}
-        albumPicker={albumPickerIds ? (
-          <AlbumPicker
-            ids={albumPickerIds}
-            onClose={() => setAlbumPickerIds(null)}
-            onAdded={() => {
-              setAlbumPickerIds(null);
-              setLibraryTick((value) => value + 1);
-            }}
-          />
-        ) : null}
-        toast={toast}
-        onUndo={() => undoDelete().catch(() => undefined)}
-        onDismissToast={() => setToast(null)}
-      />
-    );
-  }
-
   return (
     <SafeAreaView style={styles.shell} edges={["top", "left", "right"]}>
       <StatusBar style="dark" />
@@ -722,7 +717,7 @@ function RootApp() {
             queue={queue}
             grouping={grouping}
             onGroupingChange={changeGrouping}
-            onOpen={setViewerId}
+            onOpen={openViewer}
             onSignOut={async () => { await signOut(); setSignedIn(false); }}
             onEnterSelect={enterSelect}
             onCancelSelect={cancelSelect}
@@ -730,15 +725,15 @@ function RootApp() {
             onOpenSearch={() => { cancelSelect(); setTab("search"); }}
           />
         )}
-        {tab === "albums" && <AlbumsScreen libraryTick={libraryTick} onOpen={setViewerId} />}
+        {tab === "albums" && <AlbumsScreen libraryTick={libraryTick} onOpen={openViewer} />}
         {tab === "upload" && <UploadScreen queue={queue} setQueue={setQueue} />}
-        {tab === "search" && <SearchScreen libraryTick={libraryTick} onOpen={setViewerId} />}
+        {tab === "search" && <SearchScreen libraryTick={libraryTick} onOpen={openViewer} />}
         {tab === "favorites" && (
           <FavoritesScreen
             libraryTick={libraryTick}
             grouping={grouping}
             onGroupingChange={changeGrouping}
-            onOpen={setViewerId}
+            onOpen={openViewer}
           />
         )}
       </View>
@@ -747,7 +742,13 @@ function RootApp() {
           <ActionBarButton label="Add to album" onPress={() => selected.size && setAlbumPickerIds([...selected])} />
           <ActionBarButton label="Save to device" onPress={() => saveIds([...selected]).catch((err) => setToast({ ids: [], message: err instanceof Error ? err.message : "Could not save" }))} />
           <ActionBarButton label="Favorite" onPress={() => favoriteIds([...selected]).then(cancelSelect).catch(() => undefined)} />
-          <ActionBarButton label="Delete" danger onPress={() => deleteIds([...selected]).catch(() => undefined)} />
+          <ActionBarButton label="Delete" danger onPress={() => {
+            const ids = [...selected];
+            if (!ids.length) return;
+            confirmDelete(ids.length, "item", () => {
+              deleteIds(ids).catch((err) => setToast({ ids: [], message: err instanceof Error ? err.message : "Could not delete" }));
+            });
+          }} />
         </View>
       ) : (
         <View style={[styles.tabBar, { paddingBottom: Math.max(insets.bottom, 8) }]}>
@@ -779,7 +780,39 @@ function RootApp() {
           </Pressable>
         </View>
       )}
-      {albumPickerIds ? (
+      <Modal
+        visible={viewerId !== null}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        allowSwipeDismissal
+        onRequestClose={closeViewer}
+      >
+        {viewerContentId ? (
+          <ViewerScreen
+            key={viewerContentId}
+            initialId={viewerContentId}
+            onClose={closeViewer}
+            onChanged={() => setLibraryTick((value) => value + 1)}
+            onAddToAlbum={(id) => setAlbumPickerIds([id])}
+            onDeleted={(id) => {
+              setToast({ ids: [id], message: "Moved to Trash" });
+              closeViewer();
+              setLibraryTick((value) => value + 1);
+            }}
+            albumPicker={viewerId && albumPickerIds ? (
+              <AlbumPicker
+                ids={albumPickerIds}
+                onClose={() => setAlbumPickerIds(null)}
+                onAdded={() => {
+                  setAlbumPickerIds(null);
+                  setLibraryTick((value) => value + 1);
+                }}
+              />
+            ) : null}
+          />
+        ) : null}
+      </Modal>
+      {albumPickerIds && !viewerId ? (
         <AlbumPicker
           ids={albumPickerIds}
           onClose={() => setAlbumPickerIds(null)}
@@ -1532,6 +1565,7 @@ const UploadTile = memo(function UploadTile({
 function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (update: UploadItem[] | ((current: UploadItem[]) => UploadItem[])) => void }) {
   const [allowed, setAllowed] = useState(false);
   const [assets, setAssets] = useState<DeviceAsset[]>([]);
+  const [libraryTotal, setLibraryTotal] = useState<number | null>(null);
   const [cursor, setCursor] = useState<string | undefined>();
   const [hasNext, setHasNext] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -1587,8 +1621,10 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
       : batchCounts.duplicate && !batchCounts.saved
         ? "Already in library"
         : "Uploaded";
-  const pendingLabel = `${assets.length} not in your vault yet`;
-  const selectedLabel = `${selected.size} selected`;
+  const selectionTitle = selected.size ? `${selected.size} selected` : "Choose what to add";
+  const libraryLabel = libraryTotal === null
+    ? "Loading your library"
+    : `${libraryTotal.toLocaleString()} ${libraryTotal === 1 ? "item" : "items"} in your phone library`;
   const uploadLabel = uploading
     ? "Uploading"
     : selected.size === 0
@@ -1596,7 +1632,6 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
       : selected.size === 1
         ? "Upload 1 item"
         : `Upload ${selected.size} items`;
-  const allSelected = assets.length > 0 && selected.size === assets.length;
 
   const collectPending = useCallback(async (reset: boolean, after?: string) => {
     const vaultNames = vaultNamesRef.current;
@@ -1604,14 +1639,16 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
     let nextAfter = after;
     let nextPage = true;
     let pages = 0;
+    let totalCount = 0;
     while (nextPage && pending.length < (reset ? 36 : 18) && pages < 10) {
       const page = await loadDeviceLibrary(reset && pages === 0 ? undefined : nextAfter);
       pending.push(...page.assets.filter((asset) => !deviceAssetInVault(asset, vaultNames)));
       nextAfter = page.endCursor;
       nextPage = page.hasNextPage;
+      totalCount = page.totalCount;
       pages += 1;
     }
-    return { pending, endCursor: nextAfter, hasNextPage: nextPage };
+    return { pending, endCursor: nextAfter, hasNextPage: nextPage, totalCount };
   }, []);
 
   const refresh = useCallback(async (reset = true) => {
@@ -1634,6 +1671,7 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
       }
       const page = await collectPending(reset, reset ? undefined : cursor);
       setAssets((current) => (reset ? page.pending : [...current, ...page.pending]));
+      setLibraryTotal(page.totalCount);
       setCursor(page.endCursor);
       setHasNext(page.hasNextPage);
       if (reset) setSelected(new Set());
@@ -1723,10 +1761,10 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
     setBatchIds([]);
   }
 
-  function toggleSelectAll() {
-    if (!assets.length || uploading) return;
+  function clearSelection() {
+    if (uploading) return;
     hapticSelect();
-    setSelected(allSelected ? new Set() : new Set(assets.map((asset) => asset.id)));
+    setSelected(new Set());
   }
 
   async function uploadSelected() {
@@ -1796,13 +1834,15 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
       <Text style={styles.uploadSubtitle}>{notice}</Text>
       <View style={styles.uploadStatusRow}>
         <View style={styles.uploadStatusCopy}>
-          <Text style={styles.uploadPendingCount}>{allowed ? pendingLabel : "Photo access needed"}</Text>
-          <Text style={styles.uploadSelectedCount}>{selectedLabel}</Text>
+          <Text style={styles.uploadPendingCount}>{allowed || loading ? selectionTitle : "Photo access needed"}</Text>
+          {allowed || loading ? <Text style={styles.uploadSelectedCount}>{libraryLabel}</Text> : null}
         </View>
         <View style={styles.uploadStatusActions}>
-          <Pressable onPress={toggleSelectAll} disabled={!assets.length || uploading} accessibilityRole="button" accessibilityLabel={allSelected ? "Deselect all" : "Select all"}>
-            <Text style={[styles.selectAllLabel, (!assets.length || uploading) && styles.selectAllDisabled]}>{allSelected ? "Deselect all" : "Select all"}</Text>
-          </Pressable>
+          {selected.size > 0 && !uploading ? (
+            <Pressable onPress={clearSelection} accessibilityRole="button" accessibilityLabel="Clear selection">
+              <Text style={styles.clearSelectionLabel}>Clear</Text>
+            </Pressable>
+          ) : null}
           <Pressable
             style={styles.iconButton}
             onPress={() => refresh(true).catch((err) => setNotice(err instanceof Error ? err.message : "Could not read the photo library"))}
@@ -1909,126 +1949,224 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
   );
 }
 
+const PAGE_GAP = 16;
+
+function stillSource(asset: AssetView, kind: "thumb" | "preview" | "poster") {
+  const uri = mediaUrl(asset, kind);
+  // Signed URLs change on every request, so cache by asset instead.
+  return uri ? { uri, cacheKey: `${asset.id}-${kind}` } : null;
+}
+
+const ViewerPage = memo(function ViewerPage({ asset, active, width, height }: { asset: AssetView; active: boolean; width: number; height: number }) {
+  const zoomRef = useRef<ScrollViewInstance>(null);
+  const zoomed = useRef(false);
+  const proxy = asset.type === "video" ? mediaUrl(asset, "proxy") : null;
+  const still = stillSource(asset, "preview") ?? stillSource(asset, "poster");
+  const size = { width, height };
+
+  useEffect(() => {
+    if (Platform.OS !== "ios" || active || !zoomed.current) return;
+    zoomed.current = false;
+    zoomRef.current?.scrollResponderZoomTo({ x: 0, y: 0, width, height, animated: false });
+  }, [active, height, width]);
+
+  if (proxy && active) return <View style={size}><VideoStage uri={proxy} /></View>;
+  if (!still) {
+    return (
+      <View style={[size, styles.viewerPageEmpty]}>
+        <View style={styles.placeholder}>
+          <Text style={styles.placeholderLabel}>{proxy ? "Video" : tilePlaceholderLabel(asset) ?? "Preview unavailable"}</Text>
+        </View>
+      </View>
+    );
+  }
+  return (
+    <ScrollView
+      ref={zoomRef}
+      style={size}
+      maximumZoomScale={4}
+      minimumZoomScale={1}
+      centerContent
+      bouncesZoom
+      alwaysBounceVertical={false}
+      showsHorizontalScrollIndicator={false}
+      showsVerticalScrollIndicator={false}
+      scrollEventThrottle={32}
+      onScroll={(event) => { zoomed.current = (event.nativeEvent.zoomScale ?? 1) > 1.01; }}
+    >
+      <ExpoImage source={still} placeholder={stillSource(asset, "thumb")} placeholderContentFit="contain" style={size} contentFit="contain" />
+    </ScrollView>
+  );
+});
+
+function ViewerPager({ items, index, width, height, onIndexChange }: {
+  items: AssetView[];
+  index: number;
+  width: number;
+  height: number;
+  onIndexChange: (index: number) => void;
+}) {
+  const listRef = useRef<FlatList<AssetView>>(null);
+  const [initialIndex] = useState(index);
+  const shownIndex = useRef(index);
+  const dragging = useRef(false);
+  const pageWidth = width + PAGE_GAP;
+
+  // Follow thumbnail taps. Swipes have already moved the list.
+  useEffect(() => {
+    const distance = Math.abs(index - shownIndex.current);
+    if (!distance) return;
+    dragging.current = false;
+    shownIndex.current = index;
+    listRef.current?.scrollToIndex({ index, animated: distance === 1 });
+  }, [index]);
+
+  return (
+    <FlatList
+      ref={listRef}
+      style={[styles.viewerPager, { width: pageWidth }]}
+      data={items}
+      extraData={index}
+      horizontal
+      pagingEnabled
+      keyExtractor={(item) => item.id}
+      initialScrollIndex={initialIndex}
+      initialNumToRender={1}
+      maxToRenderPerBatch={2}
+      windowSize={5}
+      showsHorizontalScrollIndicator={false}
+      getItemLayout={(_, itemIndex) => ({ length: pageWidth, offset: pageWidth * itemIndex, index: itemIndex })}
+      scrollEventThrottle={16}
+      onScrollBeginDrag={() => { dragging.current = true; }}
+      onScroll={(event) => {
+        if (!dragging.current) return;
+        const next = Math.max(0, Math.min(items.length - 1, Math.round(event.nativeEvent.contentOffset.x / pageWidth)));
+        if (next === shownIndex.current) return;
+        shownIndex.current = next;
+        onIndexChange(next);
+      }}
+      renderItem={({ item, index: itemIndex }) => (
+        <View style={{ width: pageWidth, height }}>
+          <ViewerPage asset={item} active={itemIndex === index} width={width} height={height} />
+        </View>
+      )}
+    />
+  );
+}
+
 function ViewerScreen({
-  id,
-  onBack,
-  onOpen,
+  initialId,
+  onClose,
+  onChanged,
   onAddToAlbum,
   onDeleted,
   albumPicker,
-  toast,
-  onUndo,
-  onDismissToast,
 }: {
-  id: string;
-  onBack: () => void;
-  onOpen: (id: string) => void;
+  initialId: string;
+  onClose: () => void;
+  onChanged: () => void;
   onAddToAlbum: (id: string) => void;
   onDeleted: (id: string) => void;
   albumPicker: ReactNode;
-  toast: { ids: string[]; message: string } | null;
-  onUndo: () => void;
-  onDismissToast: () => void;
 }) {
   const insets = useSafeAreaInsets();
   const stripRef = useRef<FlatList<AssetView>>(null);
-  const [asset, setAsset] = useState<AssetView | null>(null);
+  const [id, setId] = useState(initialId);
+  const [detail, setDetail] = useState<AssetView | null>(null);
   const [neighbors, setNeighbors] = useState<AssetView[]>([]);
   const [infoOpen, setInfoOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [notice, setNotice] = useState("");
-  const [touchX, setTouchX] = useState<number | null>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
 
   useEffect(() => {
-    api.getAsset(id).then((detail) => setAsset(detail.asset)).catch(() => undefined);
-    api.listAssets(new URLSearchParams({ sort: "captured", order: "desc" })).then((page) => setNeighbors(page.items)).catch(() => undefined);
+    let cancelled = false;
+    setNotice("");
+    api.getAsset(id).then((result) => { if (!cancelled) setDetail(result.asset); }).catch(() => undefined);
+    return () => { cancelled = true; };
   }, [id]);
 
+  useEffect(() => {
+    let cancelled = false;
+    async function loadNeighbors() {
+      let cursor: string | null = null;
+      do {
+        const params = new URLSearchParams({ sort: "captured", order: "desc" });
+        if (cursor) params.set("cursor", cursor);
+        const page = await api.listAssets(params);
+        if (cancelled) return;
+        setNeighbors((current) => {
+          const known = new Set(current.map((item) => item.id));
+          return [...current, ...page.items.filter((item) => !known.has(item.id))];
+        });
+        cursor = page.cursor;
+      } while (cursor);
+    }
+    loadNeighbors().catch(() => undefined);
+    return () => { cancelled = true; };
+  }, []);
+
   const index = neighbors.findIndex((item) => item.id === id);
+  const asset = detail?.id === id ? detail : neighbors[index] ?? null;
+  const pages = index >= 0 ? neighbors : asset ? [asset] : [];
+
   useEffect(() => {
     if (index < 0) return;
     stripRef.current?.scrollToIndex({ index, viewPosition: 0.5, animated: true });
   }, [index, neighbors.length]);
 
-  function go(delta: number) {
-    const next = neighbors[index + delta];
-    if (next) onOpen(next.id);
-  }
-
   async function toggleFavorite() {
     if (!asset) return;
     const next = await api.setFavorite(asset.id, !asset.favorite);
-    setAsset((current) => (current ? { ...current, favorite: next.asset.favorite } : next.asset));
+    const apply = (item: AssetView) => (item.id === asset.id ? { ...item, favorite: next.asset.favorite } : item);
+    setDetail((current) => (current ? apply(current) : current));
+    setNeighbors((current) => current.map(apply));
+    onChanged();
   }
 
-  async function remove() {
+  async function remove(target: string) {
     hapticDelete();
-    await api.deleteAsset(id);
-    onDeleted(id);
+    await api.deleteAsset(target);
+    onDeleted(target);
   }
 
   if (!asset) {
     return (
       <View style={[styles.center, styles.viewer]}>
-        <StatusBar style="light" />
-        <ActivityIndicator color="#F4F6FA" />
+        <ActivityIndicator color={colors.navy} />
       </View>
     );
   }
 
-  const preview = mediaUrl(asset, "preview");
-  const proxy = mediaUrl(asset, "proxy");
-  const poster = mediaUrl(asset, "poster");
-  const still = preview ?? poster;
-
   return (
-    <View style={[styles.viewer, { paddingTop: insets.top }]}>
-      <StatusBar style="light" />
+    <View style={[styles.viewer, { paddingTop: Platform.OS === "ios" ? 8 : insets.top }]}>
+      <View style={styles.viewerGrabber} />
       <View style={styles.viewerHeader}>
-        <Pressable style={styles.viewerCircle} onPress={onBack} accessibilityRole="button" accessibilityLabel="Back">
-          <Text style={styles.viewerCircleLabel}>‹</Text>
+        <Pressable style={styles.viewerCircle} hitSlop={6} onPress={onClose} accessibilityRole="button" accessibilityLabel="Close">
+          <Text style={styles.viewerCloseLabel}>✕</Text>
         </Pressable>
         <View style={styles.viewerHeading}>
           <Text style={styles.viewerDate}>{viewerDateLabel(asset.capturedAt)}</Text>
           <Text style={styles.viewerTime}>{viewerTimeLabel(asset.capturedAt)}</Text>
         </View>
-        <Pressable style={styles.viewerCircle} onPress={() => setMoreOpen(true)} accessibilityRole="button" accessibilityLabel="More">
+        <Pressable style={styles.viewerCircle} hitSlop={6} onPress={() => setMoreOpen(true)} accessibilityRole="button" accessibilityLabel="More">
           <Text style={styles.viewerMoreLabel}>···</Text>
         </Pressable>
       </View>
       <View
         style={styles.stage}
         onLayout={(event) => setStageSize({ width: event.nativeEvent.layout.width, height: event.nativeEvent.layout.height })}
-        onTouchStart={(event) => setTouchX(event.nativeEvent.pageX)}
-        onTouchEnd={(event) => {
-          if (touchX == null) return;
-          const dx = event.nativeEvent.pageX - touchX;
-          setTouchX(null);
-          if (dx > 40) go(-1);
-          if (dx < -40) go(1);
-        }}
       >
-        {asset.type === "video" && proxy ? (
-          <VideoStage uri={proxy} />
-        ) : still && stageSize.width > 0 ? (
-          <ScrollView
-            style={styles.stageMedia}
-            contentContainerStyle={styles.stageZoom}
-            maximumZoomScale={4}
-            minimumZoomScale={1}
-            centerContent
-            bouncesZoom
-            showsHorizontalScrollIndicator={false}
-            showsVerticalScrollIndicator={false}
-          >
-            <Image source={{ uri: still }} style={{ width: stageSize.width, height: stageSize.height }} resizeMode="contain" />
-          </ScrollView>
-        ) : (
-          <View style={styles.placeholder}>
-            <Text style={styles.placeholderLabel}>{tilePlaceholderLabel(asset) ?? "Preview unavailable"}</Text>
-          </View>
-        )}
+        {stageSize.width > 0 ? (
+          <ViewerPager
+            key={`${index >= 0 ? "library" : "single"}-${stageSize.width}`}
+            items={pages}
+            index={Math.max(index, 0)}
+            width={stageSize.width}
+            height={stageSize.height}
+            onIndexChange={(next) => { if (pages[next]) setId(pages[next].id); }}
+          />
+        ) : null}
       </View>
       <View style={styles.viewerStripWrap}>
         <FlatList
@@ -2046,7 +2184,7 @@ function ViewerScreen({
             const active = item.id === asset.id;
             return (
               <Pressable
-                onPress={() => onOpen(item.id)}
+                onPress={() => setId(item.id)}
                 accessibilityRole="button"
                 accessibilityLabel={item.fileName}
                 style={[styles.viewerThumb, active && styles.viewerThumbActive]}
@@ -2067,7 +2205,9 @@ function ViewerScreen({
         <ViewerTool label="Album" glyph="▣" onPress={() => onAddToAlbum(asset.id)} />
         <ViewerTool label="Share" glyph="↑" onPress={() => shareAsset(asset).catch((err) => setNotice(err instanceof Error ? err.message : "Could not share"))} />
         <ViewerTool label="Info" glyph="i" onPress={() => setInfoOpen(true)} />
-        <ViewerTool label="Delete" glyph="⌫" danger onPress={() => remove().catch(() => undefined)} />
+        <ViewerTool label="Delete" glyph="⌫" danger onPress={() => confirmDelete(1, asset.type, () => {
+          remove(asset.id).catch((err) => setNotice(err instanceof Error ? err.message : "Could not delete"));
+        })} />
       </View>
       {notice ? <Text style={[styles.viewerNotice, { bottom: 78 + insets.bottom }]}>{notice}</Text> : null}
       <Modal visible={infoOpen} transparent animationType="fade" onRequestClose={() => setInfoOpen(false)}>
@@ -2130,19 +2270,6 @@ function ViewerScreen({
         </Pressable>
       </Modal>
       {albumPicker}
-      {toast ? (
-        <View style={[styles.toast, { bottom: 24 + insets.bottom }]}>
-          <Text style={styles.toastCopy}>{toast.message}</Text>
-          {toast.ids.length ? (
-            <Pressable onPress={onUndo} accessibilityRole="button" accessibilityLabel="Undo delete">
-              <Text style={styles.toastAction}>Undo</Text>
-            </Pressable>
-          ) : null}
-          <Pressable onPress={onDismissToast} accessibilityRole="button" accessibilityLabel="Dismiss">
-            <Text style={styles.toastAction}>OK</Text>
-          </Pressable>
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -2262,8 +2389,7 @@ const styles = StyleSheet.create({
   uploadPendingCount: { color: colors.navy, fontWeight: "800", fontSize: 16 },
   uploadSelectedCount: { color: colors.navySoft, fontSize: 13 },
   uploadStatusActions: { flexDirection: "row", alignItems: "center", gap: 10 },
-  selectAllLabel: { color: colors.navy, fontWeight: "700", fontSize: 15 },
-  selectAllDisabled: { opacity: 0.4 },
+  clearSelectionLabel: { color: colors.navy, fontWeight: "700", fontSize: 15 },
   uploadCta: { marginTop: 12, marginBottom: 8, backgroundColor: colors.navy, borderRadius: 999, minHeight: 54, paddingHorizontal: 18, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 10 },
   uploadCtaDisabled: { opacity: 0.45 },
   uploadCtaLabel: { color: colors.white, fontWeight: "700", fontSize: 17 },
@@ -2309,32 +2435,33 @@ const styles = StyleSheet.create({
   selectDotLabel: { color: colors.white, fontWeight: "800", fontSize: 12 },
   tabLabel: { color: colors.navySoft, fontSize: 11 },
   tabLabelActive: { color: colors.navy, fontWeight: "700" },
-  viewer: { flex: 1, backgroundColor: "#16181D" },
-  viewerText: { color: "#F7F8FA" },
+  viewer: { flex: 1, backgroundColor: colors.white },
   viewerHeader: { minHeight: 56, paddingHorizontal: 16, flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   viewerHeading: { flex: 1, alignItems: "center", paddingHorizontal: 8 },
-  viewerDate: { color: "#F4F6FA", fontSize: 17, fontWeight: "700" },
-  viewerTime: { color: "#9AA3B2", fontSize: 13, marginTop: 2 },
-  viewerCircle: { width: 36, height: 36, borderRadius: 18, backgroundColor: "#2A2E36", alignItems: "center", justifyContent: "center" },
-  viewerCircleLabel: { color: "#F4F6FA", fontSize: 28, lineHeight: 30, marginTop: -2 },
-  viewerMoreLabel: { color: "#F4F6FA", fontSize: 18, fontWeight: "700", letterSpacing: 1 },
-  stage: { flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: "#1B1E24" },
+  viewerDate: { color: colors.navy, fontSize: 17, fontWeight: "700" },
+  viewerTime: { color: colors.navySoft, fontSize: 13, marginTop: 2 },
+  viewerCircle: { width: 36, height: 36, borderRadius: 18, backgroundColor: colors.track, alignItems: "center", justifyContent: "center" },
+  viewerCloseLabel: { color: colors.navy, fontSize: 16, fontWeight: "700" },
+  viewerGrabber: { alignSelf: "center", width: 36, height: 5, borderRadius: 3, backgroundColor: colors.placeholder },
+  viewerMoreLabel: { color: colors.navy, fontSize: 18, fontWeight: "700", letterSpacing: 1 },
+  stage: { flex: 1, overflow: "hidden", backgroundColor: colors.white },
+  viewerPager: { position: "absolute", left: 0, top: 0, bottom: 0 },
+  viewerPageEmpty: { alignItems: "center", justifyContent: "center" },
   stageMedia: { width: "100%", height: "100%" },
-  stageZoom: { flexGrow: 1, alignItems: "center", justifyContent: "center" },
-  placeholder: { width: 220, height: 220, backgroundColor: "#2A3140", alignItems: "center", justifyContent: "center", padding: 16 },
-  placeholderLabel: { color: "#D5DCE8", fontSize: 16, fontWeight: "600", textAlign: "center" },
-  viewerStripWrap: { paddingTop: 12, paddingBottom: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: "#2A2E36" },
+  placeholder: { width: 220, height: 220, backgroundColor: colors.track, alignItems: "center", justifyContent: "center", padding: 16 },
+  placeholderLabel: { color: colors.navySoft, fontSize: 16, fontWeight: "600", textAlign: "center" },
+  viewerStripWrap: { paddingTop: 12, paddingBottom: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline },
   viewerStrip: { paddingHorizontal: 16, gap: 8, alignItems: "center" },
-  viewerThumb: { width: 44, height: 44, borderRadius: 8, overflow: "hidden", backgroundColor: "#2A3140", borderWidth: 2, borderColor: "transparent" },
-  viewerThumbActive: { borderColor: "#F4F6FA" },
-  viewerThumbEmpty: { flex: 1, backgroundColor: "#3A4252" },
-  viewerHint: { color: "#9AA3B2", fontSize: 12, textAlign: "center", marginTop: 10 },
-  viewerToolbar: { flexDirection: "row", justifyContent: "space-around", alignItems: "flex-start", paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: "#2A2E36" },
+  viewerThumb: { width: 44, height: 44, borderRadius: 8, overflow: "hidden", backgroundColor: colors.placeholder, borderWidth: 2, borderColor: "transparent" },
+  viewerThumbActive: { borderColor: colors.navy },
+  viewerThumbEmpty: { flex: 1, backgroundColor: colors.placeholder },
+  viewerHint: { color: colors.navySoft, fontSize: 12, textAlign: "center", marginTop: 10 },
+  viewerToolbar: { flexDirection: "row", justifyContent: "space-around", alignItems: "flex-start", paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline },
   viewerTool: { minWidth: 64, minHeight: 52, alignItems: "center", justifyContent: "center", gap: 4 },
-  viewerToolGlyph: { color: "#F4F6FA", fontSize: 20, lineHeight: 22 },
-  viewerToolLabel: { color: "#F4F6FA", fontSize: 11, fontWeight: "600" },
-  viewerToolDanger: { color: "#E07A6A" },
-  viewerNotice: { position: "absolute", left: 16, right: 16, color: "#E07A6A", textAlign: "center" },
+  viewerToolGlyph: { color: colors.navy, fontSize: 20, lineHeight: 22 },
+  viewerToolLabel: { color: colors.navy, fontSize: 11, fontWeight: "600" },
+  viewerToolDanger: { color: colors.danger },
+  viewerNotice: { position: "absolute", left: 16, right: 16, color: colors.danger, textAlign: "center" },
   viewerMoreItem: { minHeight: 44, justifyContent: "center" },
   toast: { position: "absolute", left: 16, right: 16, backgroundColor: colors.espresso, borderRadius: 12, padding: 14, flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   toastCopy: { color: "#f7f1e8", flex: 1, paddingRight: 12 },
