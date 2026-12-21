@@ -5,7 +5,7 @@ import {
   GetJobCommand,
   MediaConvertClient,
 } from "@aws-sdk/client-mediaconvert";
-import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { CopyObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { DynamoDBDocumentClient, GetCommand, QueryCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import {
   assetIdFromOriginalKey,
@@ -21,6 +21,7 @@ import { readCaptureMetadata } from "./capture-metadata.js";
 import { applyScan, scanAsset } from "./enrich.js";
 import { decodePhotoBytes } from "./heic.js";
 import { differenceHash } from "./perceptual-hash.js";
+import { mediaConvertOutputs } from "./video-outputs.js";
 
 const tableName = process.env.TABLE_NAME ?? "photovault";
 const originalsBucket = process.env.ORIGINALS_BUCKET ?? "";
@@ -225,22 +226,15 @@ async function checkVideo(assetId: string, jobId: string) {
 async function finalizeVideo(assetId: string) {
   const asset = await requireAsset(assetId);
   const keys = derivedKeys(assetId);
+  const outputs = mediaConvertOutputs(assetId, asset.originalKey);
+  await copyDerived(outputs.proxy, keys.proxy, "video/mp4");
   try {
-    const poster = await getDerived(keys.poster);
-    const thumb = await sharp(poster).resize({ width: 400, height: 400, fit: "inside" }).webp({ quality: 72 }).toBuffer();
+    await copyDerived(outputs.poster, keys.poster, "image/jpeg");
+    const thumb = await sharp(await getDerived(keys.poster)).resize({ width: 400, height: 400, fit: "inside" }).webp({ quality: 72 }).toBuffer();
     await putDerived(keys.thumb, thumb, "image/webp");
-  } catch {
-    // MediaConvert frame capture writes poster.0000000.jpg rather than poster.jpg.
-    const alt = await firstDerived([
-      `derived/${assetId}/poster.0000000.jpg`,
-      `derived/${assetId}/poster.0000001.jpg`,
-      `derived/${assetId}/poster.jpg`,
-    ]);
-    if (alt) {
-      await putDerived(keys.poster, alt, "image/jpeg");
-      const thumb = await sharp(alt).resize({ width: 400, height: 400, fit: "inside" }).webp({ quality: 72 }).toBuffer();
-      await putDerived(keys.thumb, thumb, "image/webp");
-    }
+  } catch (error) {
+    // The video still plays without a preview image.
+    console.warn("Could not create the video preview", { assetId, error });
   }
   const backupStatus = await headBackup(asset.originalKey);
   try {
@@ -482,12 +476,16 @@ async function getDerived(key: string): Promise<Buffer> {
   return Buffer.from(await result.Body!.transformToByteArray());
 }
 
-async function firstDerived(keys: string[]): Promise<Buffer | null> {
-  for (const key of keys) {
-    const bytes = await getDerived(key).catch(() => null);
-    if (bytes) return bytes;
-  }
-  return null;
+async function copyDerived(from: string, to: string, contentType: string): Promise<void> {
+  await s3.send(
+    new CopyObjectCommand({
+      Bucket: derivedBucket,
+      CopySource: `${derivedBucket}/${encodeURI(from)}`,
+      Key: to,
+      ContentType: contentType,
+      MetadataDirective: "REPLACE",
+    }),
+  );
 }
 
 async function putDerived(key: string, body: Buffer, contentType: string): Promise<void> {
