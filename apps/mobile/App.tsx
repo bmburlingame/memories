@@ -30,12 +30,13 @@ import {
   resolveLocalFile,
   type DeviceAsset,
 } from "./src/library";
+import { FaceCrop, groupPeople, NameSheet, type NameTarget } from "./src/people";
 import { colors } from "./src/theme";
-import { mediaUrl, tilePlaceholderLabel, type AssetView, type Folder } from "./src/types";
+import { mediaUrl, tilePlaceholderLabel, type AssetFace, type AssetView, type Folder, type Person } from "./src/types";
 import { uploadLocalFile, type UploadItem, type UploadState } from "./src/upload";
 import { hasResolvedVideoThumbnail, peekVideoThumbnail, resolveVideoThumbnail } from "./src/video-thumb";
 
-type Tab = "timeline" | "albums" | "upload" | "search" | "favorites";
+type Tab = "timeline" | "albums" | "upload" | "search" | "people" | "favorites";
 type TimelineGrouping = "day" | "month";
 
 const GROUPING_KEY = "photovault.timelineGrouping";
@@ -384,8 +385,14 @@ function AlbumsGlyph({ active }: { active: boolean }) {
   );
 }
 
-function FavoritesGlyph({ active }: { active: boolean }) {
-  return <Text style={[styles.favoritesGlyph, { color: active ? colors.navy : colors.navySoft }]}>{active ? "♥" : "♡"}</Text>;
+function PeopleGlyph({ active }: { active: boolean }) {
+  const color = active ? colors.navy : colors.navySoft;
+  return (
+    <View style={styles.peopleGlyph}>
+      <View style={[styles.peopleGlyphHead, { borderColor: color }]} />
+      <View style={[styles.peopleGlyphBody, { borderColor: color }]} />
+    </View>
+  );
 }
 
 function GearIcon() {
@@ -756,6 +763,7 @@ function RootApp() {
             onCancelSelect={cancelSelect}
             onToggle={toggleSelected}
             onOpenSearch={() => { cancelSelect(); setTab("search"); }}
+            onOpenFavorites={() => { cancelSelect(); setTab("favorites"); }}
           />
         </KeptScreen>
         {tab === "albums" && <AlbumsScreen libraryTick={libraryTick} onOpen={openViewer} />}
@@ -765,8 +773,17 @@ function RootApp() {
           </KeptScreen>
         ) : null}
         {tab === "search" && <SearchScreen libraryTick={libraryTick} onOpen={openViewer} />}
+        {tab === "people" && (
+          <PeopleScreen
+            libraryTick={libraryTick}
+            onOpen={openViewer}
+            onChanged={() => setLibraryTick((value) => value + 1)}
+            onNotice={(message) => setToast({ ids: [], message })}
+          />
+        )}
         {tab === "favorites" && (
           <FavoritesScreen
+            onBack={() => setTab("timeline")}
             libraryTick={libraryTick}
             grouping={grouping}
             onGroupingChange={changeGrouping}
@@ -811,9 +828,9 @@ function RootApp() {
             <SearchIcon active={tab === "search"} />
             <Text style={[styles.tabLabel, tab === "search" && styles.tabLabelActive]}>Search</Text>
           </Pressable>
-          <Pressable style={styles.tabItem} onPress={() => { cancelSelect(); setTab("favorites"); }} accessibilityRole="button" accessibilityLabel="Favorites">
-            <FavoritesGlyph active={tab === "favorites"} />
-            <Text style={[styles.tabLabel, tab === "favorites" && styles.tabLabelActive]}>Favorites</Text>
+          <Pressable style={styles.tabItem} onPress={() => { cancelSelect(); setTab("people"); }} accessibilityRole="button" accessibilityLabel="People">
+            <PeopleGlyph active={tab === "people"} />
+            <Text style={[styles.tabLabel, tab === "people" && styles.tabLabelActive]}>People</Text>
           </Pressable>
         </View>
       )}
@@ -983,6 +1000,7 @@ function TimelineScreen({
   onCancelSelect,
   onToggle,
   onOpenSearch,
+  onOpenFavorites,
 }: {
   active: boolean;
   selecting: boolean;
@@ -997,6 +1015,7 @@ function TimelineScreen({
   onCancelSelect: () => void;
   onToggle: (id: string) => void;
   onOpenSearch: () => void;
+  onOpenFavorites: () => void;
 }) {
   const [items, setItems] = useState<AssetView[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -1181,8 +1200,8 @@ function TimelineScreen({
         ) : null}
       </ScrollView>
       <Modal visible={accountOpen} transparent animationType="fade" onRequestClose={() => setAccountOpen(false)}>
-        <Pressable style={styles.modalScrim} onPress={() => setAccountOpen(false)}>
-          <Pressable style={styles.profileCard} onPress={() => undefined}>
+        <Pressable style={styles.modalScrim} onPress={() => setAccountOpen(false)} accessible={false}>
+          <Pressable style={styles.profileCard} onPress={() => undefined} accessible={false}>
             <Text style={styles.profileTitle}>Account</Text>
             <Text style={styles.profileCopy}>
               Storage used · {storageUsed == null ? "Calculating…" : formatBytes(storageUsed)}
@@ -1197,6 +1216,17 @@ function TimelineScreen({
               accessibilityLabel="Select"
             >
               <Text style={styles.menuRowLabel}>Select</Text>
+            </Pressable>
+            <Pressable
+              style={styles.menuRow}
+              onPress={() => {
+                setAccountOpen(false);
+                onOpenFavorites();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Favorites"
+            >
+              <Text style={styles.menuRowLabel}>Favorites</Text>
             </Pressable>
             <Pressable
               style={styles.menuRow}
@@ -1382,7 +1412,7 @@ function SearchScreen({ libraryTick, onOpen }: { libraryTick: number; onOpen: (i
         <Text style={styles.homeTitle}>Search</Text>
         <TextInput
           style={styles.searchField}
-          placeholder="Search by filename, date, or label"
+          placeholder="Search by name, date, or label"
           placeholderTextColor={colors.navySoft}
           value={query}
           onChangeText={setQuery}
@@ -1402,18 +1432,202 @@ function SearchScreen({ libraryTick, onOpen }: { libraryTick: number; onOpen: (i
             onEnterSelect={() => undefined}
           />
         </View>
-        {!visible.length && !error ? <Text style={styles.emptyCopy}>{query.trim() ? "No matching photos or videos." : "Search your library by filename or date."}</Text> : null}
+        {!visible.length && !error ? <Text style={styles.emptyCopy}>{query.trim() ? "No matching photos or videos." : "Search your library by person, filename, or date."}</Text> : null}
       </ScrollView>
     </View>
   );
 }
 
+function PeopleScreen({
+  libraryTick,
+  onOpen,
+  onChanged,
+  onNotice,
+}: {
+  libraryTick: number;
+  onOpen: (id: string) => void;
+  onChanged: () => void;
+  onNotice: (message: string) => void;
+}) {
+  const [people, setPeople] = useState<Person[] | null>(null);
+  const [assets, setAssets] = useState<AssetView[]>([]);
+  const [error, setError] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+  const [gridWidth, setGridWidth] = useState(0);
+  const [personId, setPersonId] = useState<string | null>(null);
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [naming, setNaming] = useState<NameTarget | null>(null);
+  const latestLoad = useRef(0);
+
+  async function load() {
+    const run = ++latestLoad.current;
+    try {
+      const [result, all] = await Promise.all([api.listPeople(), loadAllLiveAssets()]);
+      // Saving several names quickly overlaps loads; only the newest one is right.
+      if (run !== latestLoad.current) return;
+      setPeople(result.people);
+      setAssets(all);
+      setError("");
+    } catch (err) {
+      if (run === latestLoad.current) setError(err instanceof Error ? err.message : "Could not load people");
+    }
+  }
+
+  useEffect(() => {
+    load();
+  }, [libraryTick]);
+
+  const groups = useMemo(() => groupPeople(people ?? [], assets), [people, assets]);
+  const active = groups.find((group) => group.id === personId) ?? null;
+
+  function stopSelecting() {
+    setSelecting(false);
+    setSelected(new Set());
+  }
+
+  function showPerson(id: string | null) {
+    stopSelecting();
+    setPersonId(id);
+  }
+
+  function assignSelected() {
+    if (!active) return;
+    const chosen = active.assets.filter((asset) => selected.has(asset.id));
+    const faces = chosen.flatMap((asset) => (asset.faces ?? []).filter((face) => face.personId === active.id));
+    if (!faces.length) return;
+    setNaming({ asset: chosen[0], face: faces[0], moveFaceIds: faces.map((face) => face.id), photoCount: chosen.length });
+  }
+
+  const sheet = naming ? (
+    <NameSheet
+      target={naming}
+      onClose={() => setNaming(null)}
+      onChanged={onChanged}
+      onSaved={(person) => {
+        const movedAll = !naming.moveFaceIds || naming.photoCount === active?.assets.length;
+        setNaming(null);
+        stopSelecting();
+        // Combining groups, or moving everything out, retires the old one. Follow the photos.
+        if (personId && movedAll) setPersonId(person.id);
+        onNotice(person.name ? `Saved as ${person.name}` : naming.moveFaceIds ? "Moved to a new unnamed person" : "Name removed");
+      }}
+    />
+  ) : null;
+
+  const refreshControl = (
+    <RefreshControl refreshing={refreshing} onRefresh={() => {
+      setRefreshing(true);
+      load().finally(() => setRefreshing(false));
+    }} />
+  );
+
+  if (personId) {
+    return (
+      <View style={styles.home}>
+        <ScrollView key="person" contentContainerStyle={styles.homePage} refreshControl={refreshControl}>
+          <View style={styles.headerRow}>
+            <Pressable style={styles.backButton} onPress={() => showPerson(null)} accessibilityRole="button" accessibilityLabel="Back to people">
+              <Text style={styles.headerTextButtonLabel}>‹ People</Text>
+            </Pressable>
+            {active ? (
+              <Pressable style={styles.headerTextButton} onPress={() => (selecting ? stopSelecting() : setSelecting(true))} accessibilityRole="button" accessibilityLabel={selecting ? "Cancel selection" : "Select photos"}>
+                <Text style={styles.headerTextButtonLabel}>{selecting ? "Cancel" : "Select"}</Text>
+              </Pressable>
+            ) : null}
+          </View>
+          {error ? <Text style={styles.error}>{error}</Text> : null}
+          {active ? (
+            <View style={styles.personHeader}>
+              <FaceCrop key={active.cover.face.id} asset={active.cover.asset} face={active.cover.face} size={72} />
+              <View style={styles.personHeading}>
+                <Text style={styles.personTitle} numberOfLines={2}>{active.name || "Unnamed"}</Text>
+                <Text style={styles.dayCount}>{active.assets.length} {active.assets.length === 1 ? "item" : "items"}</Text>
+              </View>
+              <Pressable style={styles.secondary} onPress={() => setNaming(active.cover)} accessibilityRole="button" accessibilityLabel={active.name ? "Edit name" : "Add name"}>
+                <Text style={styles.secondaryLabel}>{active.name ? "Edit name" : "Add name"}</Text>
+              </Pressable>
+            </View>
+          ) : people ? <Text style={styles.emptyCopy}>No photos of this person are in your library.</Text> : null}
+          {selecting ? <Text style={styles.selectHint}>Select photos that belong to someone else.</Text> : null}
+          <View onLayout={(event) => { if (event.nativeEvent.layout.width > 0) setGridWidth(event.nativeEvent.layout.width); }}>
+            <DayGrid
+              items={active?.assets ?? []}
+              width={gridWidth}
+              selecting={selecting}
+              selected={selected}
+              onOpen={onOpen}
+              onToggle={(id) => setSelected((current) => {
+                const next = new Set(current);
+                if (!next.delete(id)) next.add(id);
+                return next;
+              })}
+              onEnterSelect={(id) => {
+                hapticSelect();
+                setSelecting(true);
+                setSelected((current) => new Set(current).add(id));
+              }}
+            />
+          </View>
+        </ScrollView>
+        {selecting ? (
+          <View style={styles.assignBar}>
+            <Pressable
+              style={[styles.profileSignOut, !selected.size && styles.assignIdle]}
+              disabled={!selected.size}
+              onPress={assignSelected}
+              accessibilityRole="button"
+              accessibilityLabel="Assign to a person"
+            >
+              <Text style={styles.profileSignOutLabel}>{selected.size ? `Assign ${selected.size} to a person` : "Assign to a person"}</Text>
+            </Pressable>
+          </View>
+        ) : null}
+        {sheet}
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.home}>
+      <ScrollView key="people" contentContainerStyle={styles.homePage} refreshControl={refreshControl}>
+        <Text style={styles.homeTitle}>People</Text>
+        <Text style={styles.uploadSubtitle}>Faces found by the AI scan. Name someone once and you can search for them, including in photos you add later.</Text>
+        {error ? <Text style={styles.error}>{error}</Text> : null}
+        {!people && !error ? <ActivityIndicator style={styles.peopleLoading} color={colors.navy} /> : null}
+        <View style={styles.peopleGrid}>
+          {groups.map((group) => (
+            <View key={group.id} style={styles.personCard}>
+              <Pressable onPress={() => showPerson(group.id)} accessibilityRole="button" accessibilityLabel={`Photos of ${group.name || "unnamed person"}`}>
+                <FaceCrop key={group.cover.face.id} asset={group.cover.asset} face={group.cover.face} size={96} />
+              </Pressable>
+              <Pressable
+                style={styles.personName}
+                onPress={() => (group.name ? showPerson(group.id) : setNaming(group.cover))}
+                accessibilityRole="button"
+                accessibilityLabel={group.name || "Add name"}
+              >
+                <Text style={group.name ? styles.personNameLabel : styles.personAddLabel} numberOfLines={1}>{group.name || "Add name"}</Text>
+                <Text style={styles.dayCount}>{group.assets.length} {group.assets.length === 1 ? "item" : "items"}</Text>
+              </Pressable>
+            </View>
+          ))}
+        </View>
+        {people && !groups.length && !error ? <Text style={styles.emptyCopy}>No faces found yet. They appear here after photos are scanned.</Text> : null}
+      </ScrollView>
+      {sheet}
+    </View>
+  );
+}
+
 function FavoritesScreen({
+  onBack,
   libraryTick,
   grouping,
   onGroupingChange,
   onOpen,
 }: {
+  onBack: () => void;
   libraryTick: number;
   grouping: TimelineGrouping;
   onGroupingChange: (value: TimelineGrouping) => void;
@@ -1450,6 +1664,9 @@ function FavoritesScreen({
           load().catch((err) => setError(err instanceof Error ? err.message : "Could not load favorites")).finally(() => setRefreshing(false));
         }} />}
       >
+        <Pressable style={styles.backButton} onPress={onBack} accessibilityRole="button" accessibilityLabel="Back to timeline">
+          <Text style={styles.headerTextButtonLabel}>‹ Timeline</Text>
+        </Pressable>
         <Text style={styles.homeTitle}>Favorites</Text>
         <GroupingToggle value={grouping} onChange={onGroupingChange} />
         {error ? <Text style={styles.error}>{error}</Text> : null}
@@ -2100,6 +2317,8 @@ function ViewerScreen({
   const [neighbors, setNeighbors] = useState<AssetView[]>([]);
   const [infoOpen, setInfoOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [people, setPeople] = useState<Person[]>([]);
+  const [namingFace, setNamingFace] = useState<AssetFace | null>(null);
   const [notice, setNotice] = useState("");
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
 
@@ -2129,6 +2348,16 @@ function ViewerScreen({
     loadNeighbors().catch(() => undefined);
     return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => {
+    api.listPeople().then((result) => setPeople(result.people)).catch(() => undefined);
+  }, []);
+
+  async function refreshFaces(target: string) {
+    const [listed, fresh] = await Promise.all([api.listPeople(), api.getAsset(target)]);
+    setPeople(listed.people);
+    setDetail((current) => (current?.id === target ? fresh.asset : current));
+  }
 
   const index = neighbors.findIndex((item) => item.id === id);
   const asset = detail?.id === id ? detail : neighbors[index] ?? null;
@@ -2233,9 +2462,22 @@ function ViewerScreen({
       </View>
       {notice ? <Text style={[styles.viewerNotice, { bottom: 78 + insets.bottom }]}>{notice}</Text> : null}
       <Modal visible={infoOpen} transparent animationType="fade" onRequestClose={() => setInfoOpen(false)}>
-        <Pressable style={styles.modalScrim} onPress={() => setInfoOpen(false)}>
-          <Pressable style={styles.profileCard} onPress={() => undefined}>
+        <Pressable style={styles.modalScrim} onPress={() => setInfoOpen(false)} accessible={false}>
+          <Pressable style={styles.profileCard} onPress={() => undefined} accessible={false}>
             <Text style={styles.profileTitle}>Info</Text>
+            {asset.faces?.length ? (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.infoFaces}>
+                {asset.faces.map((face) => {
+                  const name = people.find((person) => person.id === face.personId)?.name;
+                  return (
+                    <Pressable key={face.id} style={styles.infoFace} onPress={() => setNamingFace(face)} accessibilityRole="button" accessibilityLabel={name ? `${name}, edit` : "Add name"}>
+                      <FaceCrop asset={asset} face={face} size={64} />
+                      <Text style={name ? styles.personNameLabel : styles.personAddLabel} numberOfLines={1}>{name || "Add name"}</Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            ) : null}
             <Text style={styles.profileCopy}>Date taken · {takenLabel(asset)}</Text>
             <Text style={styles.profileCopy}>File size · {formatBytes(asset.byteSize)}</Text>
             <Text style={styles.profileCopy}>
@@ -2258,6 +2500,18 @@ function ViewerScreen({
             </Pressable>
           </Pressable>
         </Pressable>
+        {namingFace ? (
+          <NameSheet
+            target={{ asset, face: namingFace }}
+            allowCorrection
+            onClose={() => setNamingFace(null)}
+            onChanged={() => {
+              refreshFaces(asset.id).catch(() => undefined);
+              onChanged();
+            }}
+            onSaved={() => setNamingFace(null)}
+          />
+        ) : null}
       </Modal>
       <Modal visible={moreOpen} transparent animationType="fade" onRequestClose={() => setMoreOpen(false)}>
         <Pressable style={styles.modalScrim} onPress={() => setMoreOpen(false)}>
@@ -2384,7 +2638,25 @@ const styles = StyleSheet.create({
   timelineGlyphCell: { width: 7, height: 7, borderRadius: 2, borderWidth: 1.5 },
   albumsGlyph: { width: 18, height: 16, borderWidth: 1.5, borderRadius: 3, alignItems: "center", justifyContent: "center" },
   albumsGlyphInner: { width: 10, height: 8, borderWidth: 1.5, borderRadius: 2 },
-  favoritesGlyph: { fontSize: 16, lineHeight: 18, fontWeight: "700" },
+  peopleGlyph: { width: 18, height: 18, alignItems: "center", justifyContent: "space-between" },
+  peopleGlyphHead: { width: 8, height: 8, borderRadius: 4, borderWidth: 1.5 },
+  peopleGlyphBody: { width: 16, height: 8, borderTopLeftRadius: 8, borderTopRightRadius: 8, borderWidth: 1.5 },
+  backButton: { minHeight: 44, justifyContent: "center", alignSelf: "flex-start", paddingRight: 16 },
+  peopleLoading: { marginTop: 32 },
+  peopleGrid: { flexDirection: "row", flexWrap: "wrap", marginTop: 20, rowGap: 20 },
+  personCard: { width: "33.33%", alignItems: "center", paddingHorizontal: 4 },
+  personName: { minHeight: 44, alignItems: "center", justifyContent: "center", maxWidth: "100%", paddingTop: 4 },
+  personNameLabel: { color: colors.navy, fontSize: 15, fontWeight: "700" },
+  personAddLabel: { color: colors.copper, fontSize: 15, fontWeight: "700" },
+  personHeader: { flexDirection: "row", alignItems: "center", gap: 14, marginBottom: 16 },
+  personHeading: { flex: 1, gap: 2 },
+  personTitle: { color: colors.navy, fontSize: 24, fontWeight: "800" },
+  selectHint: { color: colors.navySoft, marginBottom: 12 },
+  // Leaves room for the upload button, which rises above the tab bar.
+  assignBar: { paddingHorizontal: 20, paddingBottom: 32, borderTopWidth: 1, borderTopColor: colors.hairline },
+  assignIdle: { opacity: 0.4 },
+  infoFaces: { gap: 12, paddingVertical: 4 },
+  infoFace: { width: 76, minHeight: 44, alignItems: "center", gap: 4 },
   actionBar: { flexDirection: "row", borderTopWidth: 1, borderTopColor: colors.hairline, backgroundColor: colors.white, paddingTop: 8, paddingHorizontal: 8 },
   actionBarButton: { flex: 1, minHeight: 44, alignItems: "center", justifyContent: "center", paddingHorizontal: 4 },
   actionBarLabel: { color: colors.navy, fontWeight: "700", fontSize: 12, textAlign: "center" },

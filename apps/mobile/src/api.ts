@@ -1,4 +1,4 @@
-import type { AssetView, Folder, TimelinePage } from "./types";
+import type { AssetView, Folder, Person, TimelinePage } from "./types";
 import { config } from "./config";
 import { getToken, refreshSession } from "./auth";
 
@@ -81,4 +81,10 @@ export const api = {
     if (!body.asset) throw new Error("Albums are unavailable until the vault API is updated.");
     return { asset: body.asset };
   },
+  listPeople: () => request<{ people: Person[] }>("/people"),
+  // Using a name that already exists combines the two, so the returned person can differ.
+  renamePerson: (id: string, name: string) =>
+    request<{ person: Person }>(`/people/${id}`, { method: "POST", body: JSON.stringify({ name }) }),
+  reassignFace: (id: string, name: string) =>
+    request<{ person: Person }>(`/faces/${id}/person`, { method: "POST", body: JSON.stringify({ name }) }),
 };

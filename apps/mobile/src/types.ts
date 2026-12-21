@@ -30,6 +30,20 @@ export interface Gps {
   lon: number;
 }
 
+export interface AssetFace {
+  id: string;
+  /** Position within the photo, as fractions of its width and height. */
+  box: { left: number; top: number; width: number; height: number };
+  confidence: number;
+  personId: string;
+}
+
+export interface Person {
+  id: string;
+  /** Empty until someone names them. */
+  name: string;
+}
+
 export interface AssetView {
   id: string;
   type: AssetType;
@@ -49,6 +63,7 @@ export interface AssetView {
   gps?: Gps | null;
   enrichStatus?: EnrichStatus;
   scan?: ScanResult | null;
+  faces?: AssetFace[] | null;
   searchText?: string;
   hasDuplicates?: boolean;
   duplicateCount?: number;
