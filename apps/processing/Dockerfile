@@ -1,4 +1,5 @@
-# Photo Vault processing image: Node 22 + sharp with HEIC via libheif.
+# Photo Vault processing image: Node 22 + sharp. HEIC/HEVC is decoded with heic-convert
+# because sharp prebuilt binaries cannot read iPhone HEVC photos.
 # Build from the repo root after `npm run build -w apps/processing`:
 #   docker build -f apps/processing/Dockerfile -t photovault-processing apps/processing
 

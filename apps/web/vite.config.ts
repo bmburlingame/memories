@@ -15,17 +15,34 @@ export default defineConfig({
         name: "Photo Vault",
         short_name: "Vault",
         description: "Private photo and video vault",
-        theme_color: "#2A2420",
-        background_color: "#F3EEE6",
+        theme_color: "#1C2B4A",
+        background_color: "#F7F8FA",
         display: "standalone",
         start_url: "/",
         icons: [
           { src: "/icon-192.png", sizes: "192x192", type: "image/png" },
           { src: "/icon-512.png", sizes: "512x512", type: "image/png" },
         ],
+        share_target: {
+          action: "/share-target",
+          method: "POST",
+          enctype: "multipart/form-data",
+          params: {
+            title: "title",
+            text: "text",
+            files: [
+              {
+                name: "media",
+                accept: ["image/*", "video/*"],
+              },
+            ],
+          },
+        },
       },
       workbox: {
+        importScripts: ["share-target-sw.js"],
         navigateFallback: "/index.html",
+        navigateFallbackDenylist: [/^\/share-target/],
         runtimeCaching: [
           {
             urlPattern: ({ url }) => url.pathname.startsWith("/derived/") && url.pathname.endsWith("thumb.webp"),

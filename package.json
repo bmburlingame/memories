@@ -10,16 +10,18 @@
     "packages/shared",
     "apps/api",
     "apps/processing",
-    "apps/web"
+    "apps/web",
+    "apps/mobile"
   ],
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:api": "npm run dev -w apps/api",
     "dev:web": "npm run dev -w apps/web",
+    "dev:mobile": "npm run start -w apps/mobile",
     "build": "npm run build -w packages/shared && npm run build -w apps/api && npm run build -w apps/processing && npm run build -w apps/web",
     "build:api": "npm run build -w apps/api",
     "build:web": "npm run build -w apps/web",
-    "typecheck": "npm run typecheck -w packages/shared && npm run typecheck -w apps/api && npm run typecheck -w apps/processing && npm run typecheck -w apps/web",
+    "typecheck": "npm run typecheck -w packages/shared && npm run typecheck -w apps/api && npm run typecheck -w apps/processing && npm run typecheck -w apps/web && npm run typecheck -w apps/mobile",
     "test": "vitest run",
     "aws:login": "sh scripts/aws-login.sh",
     "tf:fmt": "terraform fmt -recursive infra",

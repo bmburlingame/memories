@@ -1,6 +1,7 @@
 #!/bin/sh
 # Creates the single Photo Vault Cognito user. Self-registration is off.
 # Usage: ./scripts/create-user.sh you@example.com 'a-strong-password'
+# Password: at least 10 characters, with uppercase, lowercase, a number, and a symbol.
 set -eu
 cd "$(dirname "$0")/.."
 # shellcheck disable=SC1091

@@ -7,6 +7,7 @@ coverage/
 .env
 .env.*
 !.env.example
+!**/.env.example
 !.env.aws.local.example
 .env.aws.local
 .terraform/
@@ -18,5 +19,10 @@ crash.*.log
 terraform.tfvars
 *.auto.tfvars
 apps/web/dev-dist/
+apps/mobile/.expo/
+apps/mobile/ios/
+apps/mobile/android/
 apps/processing/image/
 .local-data/
+*.tfplan
+tfplan

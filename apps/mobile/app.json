@@ -1,0 +1,55 @@
+{
+  "expo": {
+    "name": "Photo Vault",
+    "slug": "photovault",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "scheme": "photovault",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.photovault.app",
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "Photo Vault needs access to your photo library so you can upload photos and videos from this device.",
+        "NSPhotoLibraryAddUsageDescription": "Photo Vault saves photos and videos you choose back to this device."
+      }
+    },
+    "android": {
+      "package": "com.photovault.app",
+      "permissions": [
+        "READ_MEDIA_IMAGES",
+        "READ_MEDIA_VIDEO",
+        "READ_EXTERNAL_STORAGE",
+        "WRITE_EXTERNAL_STORAGE"
+      ],
+      "adaptiveIcon": {
+        "backgroundColor": "#F3EEE6",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-video",
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Photo Vault needs access to your photo library so you can upload photos and videos from this device.",
+          "savePhotosPermission": "Photo Vault saves photos and videos you choose back to this device.",
+          "isAccessMediaLocationEnabled": true
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Photo Vault needs access to your photo library so you can upload photos and videos from this device."
+        }
+      ],
+      "expo-sharing",
+      "expo-image"
+    ]
+  }
+}

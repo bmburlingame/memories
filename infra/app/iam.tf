@@ -211,6 +211,15 @@ data "aws_iam_policy_document" "processing" {
   }
 
   statement {
+    sid = "RekognitionScan"
+    actions = [
+      "rekognition:DetectLabels",
+      "rekognition:DetectText",
+    ]
+    resources = ["*"]
+  }
+
+  statement {
     sid       = "PassMediaConvertRole"
     actions   = ["iam:PassRole"]
     resources = [aws_iam_role.mediaconvert.arn]

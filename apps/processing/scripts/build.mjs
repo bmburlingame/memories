@@ -14,7 +14,7 @@ await build({
   platform: "node",
   format: "esm",
   target: "node22",
-  external: ["sharp"],
+  external: ["sharp", "heic-convert"],
   banner: { js: "import { createRequire } from 'module'; const require = createRequire(import.meta.url);" },
 });
 console.log("Wrote apps/processing/image/index.mjs");

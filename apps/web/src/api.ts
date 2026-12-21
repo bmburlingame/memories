@@ -26,7 +26,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   completeUpload: (id: string, parts: { partNumber: number; etag: string }[]) =>
-    request<{ asset: AssetView }>(`/uploads/${id}/complete`, { method: "POST", body: JSON.stringify({ parts }) }),
+    request<{ asset: AssetView; duplicate?: boolean }>(`/uploads/${id}/complete`, { method: "POST", body: JSON.stringify({ parts }) }),
   resumeParts: (id: string) =>
     request<{ uploaded: { partNumber: number; etag: string }[]; missing: { partNumber: number; url: string }[] }>(`/uploads/${id}/parts`, {
       method: "POST",

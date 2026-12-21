@@ -1,0 +1,2343 @@
+import { Image as ExpoImage } from "expo-image";
+import * as SecureStore from "expo-secure-store";
+import { StatusBar } from "expo-status-bar";
+import { useVideoPlayer, VideoView } from "expo-video";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  ActivityIndicator,
+  FlatList,
+  Image,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
+import { api, setUnauthorizedHandler } from "./src/api";
+import { getToken, signIn, signOut } from "./src/auth";
+import { saveAssetToDevice, shareAsset } from "./src/device-files";
+import { hapticDelete, hapticSelect } from "./src/haptics";
+import {
+  hasResolvedDisplayUri,
+  isDisplayableUri,
+  loadDeviceLibrary,
+  peekDisplayUri,
+  requestLibraryAccess,
+  resolveDisplayUri,
+  resolveLocalFile,
+  setDisplayUriWorkPaused,
+  type DeviceAsset,
+} from "./src/library";
+import { colors } from "./src/theme";
+import { mediaUrl, tilePlaceholderLabel, tileStillUrl, type AssetView, type Folder } from "./src/types";
+import { uploadLocalFile, type UploadItem, type UploadState } from "./src/upload";
+import { hasResolvedVideoThumbnail, peekVideoThumbnail, resolveVideoThumbnail } from "./src/video-thumb";
+
+type Tab = "timeline" | "albums" | "upload" | "search" | "favorites";
+type TimelineGrouping = "day" | "month";
+
+const GROUPING_KEY = "photovault.timelineGrouping";
+
+function dayLabel(iso: string) {
+  return new Date(iso).toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+}
+
+function monthLabel(key: string) {
+  const [year, month] = key.split("-").map(Number);
+  if (!year || !month) return key;
+  return new Date(year, month - 1, 1).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+}
+
+function groupTitle(iso: string, grouping: TimelineGrouping, key: string) {
+  return grouping === "month" ? monthLabel(key) : dayLabel(iso);
+}
+
+function groupByCapture(items: AssetView[], grouping: TimelineGrouping) {
+  const map = new Map<string, AssetView[]>();
+  for (const item of items) {
+    const key = grouping === "month" ? item.capturedAt.slice(0, 7) : item.capturedAt.slice(0, 10);
+    map.set(key, [...(map.get(key) ?? []), item]);
+  }
+  return [...map.entries()];
+}
+
+function parseGrouping(value: string | null): TimelineGrouping {
+  return value === "month" ? "month" : "day";
+}
+
+async function loadGrouping(): Promise<TimelineGrouping> {
+  try {
+    return parseGrouping(await SecureStore.getItemAsync(GROUPING_KEY));
+  } catch {
+    return "day";
+  }
+}
+
+function persistGrouping(grouping: TimelineGrouping) {
+  SecureStore.setItemAsync(GROUPING_KEY, grouping).catch(() => undefined);
+}
+
+function countLabel(items: AssetView[], filter: string) {
+  const count = items.length;
+  const photosOnly = filter === "photo" || items.every((item) => item.type === "photo");
+  const videosOnly = filter === "video" || items.every((item) => item.type === "video");
+  if (photosOnly) return `${count} photo${count === 1 ? "" : "s"}`;
+  if (videosOnly) return `${count} video${count === 1 ? "" : "s"}`;
+  return `${count} item${count === 1 ? "" : "s"}`;
+}
+
+function matchesQuery(item: AssetView, query: string) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  const scanBits = [
+    item.searchText ?? "",
+    ...(item.scan?.labels.map((label) => label.name) ?? []),
+    ...(item.scan?.objects.map((label) => label.name) ?? []),
+    ...(item.scan?.text.map((line) => line.text) ?? []),
+  ].join(" ").toLowerCase();
+  return item.fileName.toLowerCase().includes(needle)
+    || dayLabel(item.capturedAt).toLowerCase().includes(needle)
+    || item.capturedAt.toLowerCase().includes(needle)
+    || scanBits.includes(needle);
+}
+
+function scanStatusLabel(asset: AssetView) {
+  const status = asset.scan?.status ?? asset.enrichStatus;
+  if (status === "ready") return asset.scan?.source === "local-dev" ? "Local development scan complete" : "Scan complete";
+  if (status === "failed") return "Scan failed";
+  if (status === "skipped" || status === "disabled") return "Not scanned yet";
+  return "Scan pending";
+}
+
+function takenLabel(asset: AssetView) {
+  const taken = new Date(asset.capturedAt).toLocaleString();
+  if (asset.capturedAtSource === "upload" || (!asset.capturedAtSource && asset.capturedAt === asset.uploadedAt)) {
+    return `${taken} (from upload time; no capture date found)`;
+  }
+  return taken;
+}
+
+function viewerDateLabel(iso: string) {
+  return new Date(iso).toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+}
+
+function viewerTimeLabel(iso: string) {
+  return new Date(iso).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+}
+
+function durationLabel(seconds: number | null) {
+  if (!seconds) return null;
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.round(seconds % 60).toString().padStart(2, "0");
+  return `${minutes}:${rest}`;
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function locationLabel(asset: AssetView) {
+  if (!asset.gps) return null;
+  return `${asset.gps.lat.toFixed(5)}, ${asset.gps.lon.toFixed(5)}`;
+}
+
+function columnsForDay(count: number) {
+  if (count <= 1) return 1;
+  if (count === 2 || count === 4) return 2;
+  return 3;
+}
+
+async function loadAllLiveAssets() {
+  const items: AssetView[] = [];
+  let cursor: string | null = null;
+  do {
+    const params = new URLSearchParams({ sort: "captured", order: "desc" });
+    if (cursor) params.set("cursor", cursor);
+    const page = await api.listAssets(params);
+    items.push(...page.items);
+    cursor = page.cursor;
+  } while (cursor);
+  return items;
+}
+
+async function loadFavoriteAssets() {
+  const items: AssetView[] = [];
+  let cursor: string | null = null;
+  do {
+    const params = new URLSearchParams({ sort: "captured", order: "desc", favorite: "true" });
+    if (cursor) params.set("cursor", cursor);
+    const page = await api.listAssets(params);
+    items.push(...page.items);
+    cursor = page.cursor;
+  } while (cursor);
+  return items.filter((item) => Boolean(item.favorite));
+}
+
+async function loadVaultFileNames() {
+  const names = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const params = new URLSearchParams({ sort: "uploaded", order: "desc" });
+    if (cursor) params.set("cursor", cursor);
+    const page = await api.listAssets(params);
+    for (const item of page.items) {
+      if (item.fileName) names.add(item.fileName.toLowerCase());
+    }
+    cursor = page.cursor;
+  } while (cursor);
+  return names;
+}
+
+function deviceAssetInVault(asset: DeviceAsset, vaultNames: Set<string>) {
+  const name = asset.filename?.trim().toLowerCase();
+  return Boolean(name && vaultNames.has(name));
+}
+
+function VideoStage({ uri }: { uri: string }) {
+  const player = useVideoPlayer(uri, (instance) => {
+    instance.loop = false;
+  });
+  return <VideoView player={player} style={styles.stageMedia} nativeControls />;
+}
+
+function VideoFrameThumb({ uri }: { uri: string }) {
+  const [thumb, setThumb] = useState(() => peekVideoThumbnail(uri));
+  const [resolving, setResolving] = useState(() => !hasResolvedVideoThumbnail(uri));
+
+  useEffect(() => {
+    const cached = peekVideoThumbnail(uri);
+    if (cached || hasResolvedVideoThumbnail(uri)) {
+      setThumb(cached);
+      setResolving(false);
+      return;
+    }
+    let cancelled = false;
+    setResolving(true);
+    resolveVideoThumbnail(uri)
+      .then((next) => {
+        if (cancelled) return;
+        setThumb(next);
+        setResolving(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setThumb(undefined);
+        setResolving(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [uri]);
+
+  if (thumb) return <ExpoImage source={thumb} style={styles.tileImage} contentFit="cover" />;
+  if (resolving) {
+    return (
+      <View style={styles.tileSpinner}>
+        <ActivityIndicator color={colors.navy} size="small" />
+      </View>
+    );
+  }
+  return null;
+}
+
+function TimelineTile({
+  item,
+  style,
+  onPress,
+  onLongPress,
+  selected,
+  selecting,
+  overflow = 0,
+  children,
+}: {
+  item: AssetView;
+  style: object;
+  onPress: () => void;
+  onLongPress?: () => void;
+  selected?: boolean;
+  selecting?: boolean;
+  overflow?: number;
+  children?: ReactNode;
+}) {
+  const thumb = tileStillUrl(item);
+  const proxy = item.type === "video" ? mediaUrl(item, "proxy") : null;
+  const [failed, setFailed] = useState(false);
+  const showImage = Boolean(thumb) && item.status === "ready" && !failed;
+  const showVideoFrame = item.type === "video" && item.status === "ready" && Boolean(proxy) && !showImage;
+  const label = tilePlaceholderLabel(item, failed || !thumb);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [thumb, item.status]);
+
+  return (
+    <Pressable
+      style={[styles.mosaicTile, style]}
+      onPress={onPress}
+      onLongPress={onLongPress}
+      delayLongPress={280}
+      accessibilityRole="button"
+      accessibilityLabel={item.fileName}
+    >
+      {showImage ? <Image source={{ uri: thumb! }} style={styles.tileImage} resizeMode="cover" onError={() => setFailed(true)} /> : null}
+      {showVideoFrame && proxy ? <VideoFrameThumb uri={proxy} /> : null}
+      {label ? (
+        <View style={styles.tilePlaceholder}>
+          <Text style={styles.tileNote}>{label}</Text>
+        </View>
+      ) : null}
+      {children}
+      {selecting ? (
+        <View style={[styles.checkMark, selected && styles.checkMarkOn]}>
+          {selected ? <Text style={styles.checkMarkLabel}>✓</Text> : null}
+        </View>
+      ) : item.favorite ? (
+        <Text style={styles.favoriteBadge}>♥</Text>
+      ) : null}
+      {overflow > 0 ? (
+        <View style={styles.overflowBadge}>
+          <Text style={styles.overflowLabel}>+{overflow}</Text>
+        </View>
+      ) : item.type === "video" && durationLabel(item.durationSec) ? (
+        <Text style={styles.badge}>{durationLabel(item.durationSec)}</Text>
+      ) : null}
+    </Pressable>
+  );
+}
+
+function SearchIcon({ active = false }: { active?: boolean }) {
+  const color = active ? colors.navy : colors.navySoft;
+  return (
+    <View style={styles.searchIcon}>
+      <View style={[styles.searchLens, { borderColor: color }]} />
+      <View style={[styles.searchHandle, { backgroundColor: color }]} />
+    </View>
+  );
+}
+
+function ProfileIcon() {
+  return (
+    <View style={styles.profileGlyph}>
+      <View style={styles.profileHead} />
+      <View style={styles.profileBody} />
+    </View>
+  );
+}
+
+function TimelineGlyph({ active }: { active: boolean }) {
+  const color = active ? colors.navy : colors.navySoft;
+  return (
+    <View style={styles.timelineGlyph}>
+      <View style={[styles.timelineGlyphCell, { borderColor: color }]} />
+      <View style={[styles.timelineGlyphCell, { borderColor: color }]} />
+      <View style={[styles.timelineGlyphCell, { borderColor: color }]} />
+      <View style={[styles.timelineGlyphCell, { borderColor: color }]} />
+    </View>
+  );
+}
+
+function AlbumsGlyph({ active }: { active: boolean }) {
+  const color = active ? colors.navy : colors.navySoft;
+  return (
+    <View style={[styles.albumsGlyph, { borderColor: color }]}>
+      <View style={[styles.albumsGlyphInner, { borderColor: color }]} />
+    </View>
+  );
+}
+
+function FavoritesGlyph({ active }: { active: boolean }) {
+  return <Text style={[styles.favoritesGlyph, { color: active ? colors.navy : colors.navySoft }]}>{active ? "♥" : "♡"}</Text>;
+}
+
+function GearIcon() {
+  return (
+    <View style={styles.gearIcon}>
+      <View style={styles.gearRing} />
+      <View style={styles.gearHub} />
+    </View>
+  );
+}
+
+function RefreshGlyph() {
+  return (
+    <View style={styles.refreshIcon}>
+      <View style={styles.refreshArc} />
+      <View style={styles.refreshHead} />
+    </View>
+  );
+}
+
+function UploadGlyph() {
+  return (
+    <View style={styles.uploadGlyph}>
+      <View style={styles.uploadGlyphStem} />
+      <View style={styles.uploadGlyphHead} />
+      <View style={styles.uploadGlyphBase} />
+    </View>
+  );
+}
+
+function BackupGlyph({ state }: { state: "ok" | "uploading" | "error" }) {
+  const color = state === "error" ? colors.danger : state === "uploading" ? colors.copper : colors.forest;
+  return (
+    <View style={styles.backupGlyph}>
+      <View style={[styles.backupCloud, { borderColor: color }]} />
+      {state === "ok" ? <Text style={[styles.backupMark, { color }]}>✓</Text> : null}
+      {state === "error" ? <Text style={[styles.backupMark, { color }]}>!</Text> : null}
+    </View>
+  );
+}
+
+const GRID_GAP = 4;
+const MOSAIC_GAP = 8;
+
+function DayGrid({
+  items,
+  width,
+  selecting,
+  selected,
+  onOpen,
+  onToggle,
+  onEnterSelect,
+}: {
+  items: AssetView[];
+  width: number;
+  selecting: boolean;
+  selected: Set<string>;
+  onOpen: (id: string) => void;
+  onToggle: (id: string) => void;
+  onEnterSelect: (id: string) => void;
+}) {
+  if (width <= 0 || !items.length) return null;
+  const columns = columnsForDay(items.length);
+  const size = columns === 1 ? width : (width - GRID_GAP * (columns - 1)) / columns;
+  const height = columns === 1 ? Math.round(width * 0.72) : size;
+
+  return (
+    <View style={styles.dayGrid}>
+      {items.map((item) => (
+        <TimelineTile
+          key={item.id}
+          item={item}
+          style={{ width: size, height }}
+          selecting={selecting}
+          selected={selected.has(item.id)}
+          onPress={() => (selecting ? onToggle(item.id) : onOpen(item.id))}
+          onLongPress={() => onEnterSelect(item.id)}
+        />
+      ))}
+    </View>
+  );
+}
+
+function DayMosaic({
+  items,
+  width,
+  expanded,
+  selecting,
+  selected,
+  onOpen,
+  onToggle,
+  onEnterSelect,
+  onExpand,
+}: {
+  items: AssetView[];
+  width: number;
+  expanded: boolean;
+  selecting: boolean;
+  selected: Set<string>;
+  onOpen: (id: string) => void;
+  onToggle: (id: string) => void;
+  onEnterSelect: (id: string) => void;
+  onExpand: () => void;
+}) {
+  if (width <= 0 || !items.length) return null;
+
+  const collapsed = !expanded && !selecting && items.length > 3;
+  const visible = collapsed ? items.slice(0, 3) : items;
+  const overflow = collapsed ? items.length - 3 : 0;
+  const count = visible.length;
+  const press = (id: string) => (selecting ? onToggle(id) : onOpen(id));
+
+  if (count === 1) {
+    return (
+      <TimelineTile
+        item={visible[0]}
+        style={{ width, height: Math.round(width * 0.52) }}
+        selecting={selecting}
+        selected={selected.has(visible[0].id)}
+        onPress={() => press(visible[0].id)}
+        onLongPress={() => onEnterSelect(visible[0].id)}
+      />
+    );
+  }
+
+  if (count === 2) {
+    const size = (width - MOSAIC_GAP) / 2;
+    return (
+      <View style={styles.mosaicRow}>
+        {visible.map((item) => (
+          <TimelineTile
+            key={item.id}
+            item={item}
+            style={{ width: size, height: size }}
+            selecting={selecting}
+            selected={selected.has(item.id)}
+            onPress={() => press(item.id)}
+            onLongPress={() => onEnterSelect(item.id)}
+          />
+        ))}
+      </View>
+    );
+  }
+
+  if (count === 3 && !collapsed) {
+    const size = (width - MOSAIC_GAP * 2) / 3;
+    return (
+      <View style={styles.mosaicRow}>
+        {visible.map((item) => (
+          <TimelineTile
+            key={item.id}
+            item={item}
+            style={{ width: size, height: size }}
+            selecting={selecting}
+            selected={selected.has(item.id)}
+            onPress={() => press(item.id)}
+            onLongPress={() => onEnterSelect(item.id)}
+          />
+        ))}
+      </View>
+    );
+  }
+
+  const right = Math.round((width - MOSAIC_GAP) * 0.36);
+  const left = width - MOSAIC_GAP - right;
+  const featuredHeight = left;
+  const smallHeight = (featuredHeight - MOSAIC_GAP) / 2;
+  const rest = collapsed ? [] : visible.slice(3);
+  const restSize = rest.length ? (width - MOSAIC_GAP * 2) / 3 : 0;
+
+  return (
+    <View style={{ gap: MOSAIC_GAP }}>
+      <View style={styles.mosaicRow}>
+        <TimelineTile
+          item={visible[0]}
+          style={{ width: left, height: featuredHeight }}
+          selecting={selecting}
+          selected={selected.has(visible[0].id)}
+          onPress={() => press(visible[0].id)}
+          onLongPress={() => onEnterSelect(visible[0].id)}
+        />
+        <View style={{ gap: MOSAIC_GAP }}>
+          <TimelineTile
+            item={visible[1]}
+            style={{ width: right, height: smallHeight }}
+            selecting={selecting}
+            selected={selected.has(visible[1].id)}
+            onPress={() => press(visible[1].id)}
+            onLongPress={() => onEnterSelect(visible[1].id)}
+          />
+          <TimelineTile
+            item={visible[2]}
+            style={{ width: right, height: smallHeight }}
+            overflow={overflow}
+            selecting={selecting}
+            selected={selected.has(visible[2].id)}
+            onPress={() => (overflow ? onExpand() : press(visible[2].id))}
+            onLongPress={() => onEnterSelect(visible[2].id)}
+          />
+        </View>
+      </View>
+      {rest.length ? (
+        <View style={styles.mosaicWrap}>
+          {rest.map((item) => (
+            <TimelineTile
+              key={item.id}
+              item={item}
+              style={{ width: restSize, height: restSize }}
+              selecting={selecting}
+              selected={selected.has(item.id)}
+              onPress={() => press(item.id)}
+              onLongPress={() => onEnterSelect(item.id)}
+            />
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+export default function App() {
+  return (
+    <SafeAreaProvider>
+      <RootApp />
+    </SafeAreaProvider>
+  );
+}
+
+function RootApp() {
+  const insets = useSafeAreaInsets();
+  const [ready, setReady] = useState(false);
+  const [signedIn, setSignedIn] = useState(false);
+  const [tab, setTab] = useState<Tab>("timeline");
+  const [viewerId, setViewerId] = useState<string | null>(null);
+  const [queue, setQueue] = useState<UploadItem[]>([]);
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [albumPickerIds, setAlbumPickerIds] = useState<string[] | null>(null);
+  const [toast, setToast] = useState<{ ids: string[]; message: string } | null>(null);
+  const [libraryTick, setLibraryTick] = useState(0);
+  const [grouping, setGrouping] = useState<TimelineGrouping>("day");
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 6000);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => setSignedIn(false));
+    Promise.all([getToken(), loadGrouping()]).then(([token, storedGrouping]) => {
+      setSignedIn(Boolean(token));
+      setGrouping(storedGrouping);
+      setReady(true);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  const changeGrouping = useCallback((next: TimelineGrouping) => {
+    setGrouping(next);
+    persistGrouping(next);
+  }, []);
+
+  const enterSelect = useCallback((id?: string) => {
+    hapticSelect();
+    setSelecting(true);
+    if (id) setSelected(new Set([id]));
+  }, []);
+
+  const cancelSelect = useCallback(() => {
+    setSelecting(false);
+    setSelected(new Set());
+  }, []);
+
+  const toggleSelected = useCallback((id: string) => {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  async function deleteIds(ids: string[]) {
+    if (!ids.length) return;
+    hapticDelete();
+    for (const id of ids) await api.deleteAsset(id);
+    setToast({ ids, message: ids.length === 1 ? "Moved to Trash" : `${ids.length} items moved to Trash` });
+    cancelSelect();
+    setViewerId(null);
+    setLibraryTick((value) => value + 1);
+  }
+
+  async function undoDelete() {
+    if (!toast) return;
+    for (const id of toast.ids) await api.restoreAsset(id);
+    setToast(null);
+    setLibraryTick((value) => value + 1);
+  }
+
+  async function favoriteIds(ids: string[], favorite = true) {
+    for (const id of ids) await api.setFavorite(id, favorite);
+    setLibraryTick((value) => value + 1);
+  }
+
+  async function saveIds(ids: string[]) {
+    for (const id of ids) {
+      const detail = await api.getAsset(id);
+      await saveAssetToDevice(detail.asset);
+    }
+    setToast({ ids: [], message: ids.length === 1 ? "Saved to this device" : `${ids.length} items saved to this device` });
+  }
+
+  if (!ready) {
+    return (
+      <View style={styles.center}>
+        <ActivityIndicator color={colors.copper} />
+      </View>
+    );
+  }
+
+  if (!signedIn) {
+    return <SignInScreen onSignedIn={() => setSignedIn(true)} />;
+  }
+
+  if (viewerId) {
+    return (
+      <ViewerScreen
+        id={viewerId}
+        onBack={() => setViewerId(null)}
+        onOpen={setViewerId}
+        onAddToAlbum={(id) => setAlbumPickerIds([id])}
+        onDeleted={(id) => {
+          setToast({ ids: [id], message: "Moved to Trash" });
+          setViewerId(null);
+          setLibraryTick((value) => value + 1);
+        }}
+        albumPicker={albumPickerIds ? (
+          <AlbumPicker
+            ids={albumPickerIds}
+            onClose={() => setAlbumPickerIds(null)}
+            onAdded={() => {
+              setAlbumPickerIds(null);
+              setLibraryTick((value) => value + 1);
+            }}
+          />
+        ) : null}
+        toast={toast}
+        onUndo={() => undoDelete().catch(() => undefined)}
+        onDismissToast={() => setToast(null)}
+      />
+    );
+  }
+
+  return (
+    <SafeAreaView style={styles.shell} edges={["top", "left", "right"]}>
+      <StatusBar style="dark" />
+      <View style={styles.body}>
+        {tab === "timeline" && (
+          <TimelineScreen
+            selecting={selecting}
+            selected={selected}
+            libraryTick={libraryTick}
+            queue={queue}
+            grouping={grouping}
+            onGroupingChange={changeGrouping}
+            onOpen={setViewerId}
+            onSignOut={async () => { await signOut(); setSignedIn(false); }}
+            onEnterSelect={enterSelect}
+            onCancelSelect={cancelSelect}
+            onToggle={toggleSelected}
+            onOpenSearch={() => { cancelSelect(); setTab("search"); }}
+          />
+        )}
+        {tab === "albums" && <AlbumsScreen libraryTick={libraryTick} onOpen={setViewerId} />}
+        {tab === "upload" && <UploadScreen queue={queue} setQueue={setQueue} />}
+        {tab === "search" && <SearchScreen libraryTick={libraryTick} onOpen={setViewerId} />}
+        {tab === "favorites" && (
+          <FavoritesScreen
+            libraryTick={libraryTick}
+            grouping={grouping}
+            onGroupingChange={changeGrouping}
+            onOpen={setViewerId}
+          />
+        )}
+      </View>
+      {selecting && tab === "timeline" ? (
+        <View style={[styles.actionBar, { paddingBottom: Math.max(insets.bottom, 10) }]}>
+          <ActionBarButton label="Add to album" onPress={() => selected.size && setAlbumPickerIds([...selected])} />
+          <ActionBarButton label="Save to device" onPress={() => saveIds([...selected]).catch((err) => setToast({ ids: [], message: err instanceof Error ? err.message : "Could not save" }))} />
+          <ActionBarButton label="Favorite" onPress={() => favoriteIds([...selected]).then(cancelSelect).catch(() => undefined)} />
+          <ActionBarButton label="Delete" danger onPress={() => deleteIds([...selected]).catch(() => undefined)} />
+        </View>
+      ) : (
+        <View style={[styles.tabBar, { paddingBottom: Math.max(insets.bottom, 8) }]}>
+          <Pressable style={styles.tabItem} onPress={() => { cancelSelect(); setTab("timeline"); }} accessibilityRole="button" accessibilityLabel="Timeline">
+            <TimelineGlyph active={tab === "timeline"} />
+            <Text style={[styles.tabLabel, tab === "timeline" && styles.tabLabelActive]}>Timeline</Text>
+          </Pressable>
+          <Pressable style={styles.tabItem} onPress={() => { cancelSelect(); setTab("albums"); }} accessibilityRole="button" accessibilityLabel="Albums">
+            <AlbumsGlyph active={tab === "albums"} />
+            <Text style={[styles.tabLabel, tab === "albums" && styles.tabLabelActive]}>Albums</Text>
+          </Pressable>
+          <View style={styles.tabCenter}>
+            <Pressable
+              style={[styles.uploadFab, tab === "upload" && styles.uploadFabActive]}
+              onPress={() => { cancelSelect(); setTab("upload"); }}
+              accessibilityRole="button"
+              accessibilityLabel="Upload"
+            >
+              <Text style={styles.uploadFabLabel}>+</Text>
+            </Pressable>
+          </View>
+          <Pressable style={styles.tabItem} onPress={() => { cancelSelect(); setTab("search"); }} accessibilityRole="button" accessibilityLabel="Search">
+            <SearchIcon active={tab === "search"} />
+            <Text style={[styles.tabLabel, tab === "search" && styles.tabLabelActive]}>Search</Text>
+          </Pressable>
+          <Pressable style={styles.tabItem} onPress={() => { cancelSelect(); setTab("favorites"); }} accessibilityRole="button" accessibilityLabel="Favorites">
+            <FavoritesGlyph active={tab === "favorites"} />
+            <Text style={[styles.tabLabel, tab === "favorites" && styles.tabLabelActive]}>Favorites</Text>
+          </Pressable>
+        </View>
+      )}
+      {albumPickerIds ? (
+        <AlbumPicker
+          ids={albumPickerIds}
+          onClose={() => setAlbumPickerIds(null)}
+          onAdded={() => {
+            setAlbumPickerIds(null);
+            cancelSelect();
+            setLibraryTick((value) => value + 1);
+          }}
+        />
+      ) : null}
+      {toast ? (
+        <View style={[styles.toast, { bottom: 88 + insets.bottom }]}>
+          <Text style={styles.toastCopy}>{toast.message}</Text>
+          {toast.ids.length ? (
+            <Pressable style={styles.toastActionHit} onPress={() => undoDelete().catch(() => undefined)} accessibilityRole="button" accessibilityLabel="Undo delete">
+              <Text style={styles.toastAction}>Undo</Text>
+            </Pressable>
+          ) : null}
+          <Pressable style={styles.toastActionHit} onPress={() => setToast(null)} accessibilityRole="button" accessibilityLabel="Dismiss">
+            <Text style={styles.toastAction}>OK</Text>
+          </Pressable>
+        </View>
+      ) : null}
+    </SafeAreaView>
+  );
+}
+
+function GroupingToggle({ value, onChange }: { value: TimelineGrouping; onChange: (value: TimelineGrouping) => void }) {
+  return (
+    <View style={styles.groupingTrack}>
+      {(["day", "month"] as const).map((option) => (
+        <Pressable
+          key={option}
+          style={[styles.groupingChip, value === option && styles.groupingChipActive]}
+          onPress={() => onChange(option)}
+          accessibilityRole="button"
+          accessibilityLabel={option === "day" ? "Daily" : "Monthly"}
+          accessibilityState={{ selected: value === option }}
+        >
+          <Text style={[styles.groupingChipLabel, value === option && styles.groupingChipLabelActive]}>
+            {option === "day" ? "Daily" : "Monthly"}
+          </Text>
+        </Pressable>
+      ))}
+    </View>
+  );
+}
+
+function ActionBarButton({ label, onPress, danger }: { label: string; onPress: () => void; danger?: boolean }) {
+  return (
+    <Pressable style={styles.actionBarButton} onPress={onPress} accessibilityRole="button" accessibilityLabel={label}>
+      <Text style={[styles.actionBarLabel, danger && styles.dangerLabel]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function SignInScreen({ onSignedIn }: { onSignedIn: () => void }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function submit() {
+    if (!email.trim() || !password) {
+      setError("Enter the email and password for your vault account.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await signIn(email, password);
+      onSignedIn();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Sign-in failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <SafeAreaView style={styles.center}>
+      <StatusBar style="dark" />
+      <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={styles.cardWrap}>
+        <View style={styles.card}>
+          <Text style={styles.title}>Photo Vault</Text>
+          <Text style={styles.muted}>Private library. Sign in with the account created for you.</Text>
+          <Text style={styles.label}>Email</Text>
+          <TextInput
+            style={styles.input}
+            autoCapitalize="none"
+            autoCorrect={false}
+            autoComplete="username"
+            textContentType="username"
+            keyboardType="email-address"
+            returnKeyType="next"
+            value={email}
+            onChangeText={setEmail}
+          />
+          <Text style={styles.label}>Password</Text>
+          <TextInput
+            style={styles.input}
+            secureTextEntry
+            autoComplete="password"
+            textContentType="password"
+            returnKeyType="go"
+            value={password}
+            onChangeText={setPassword}
+            onSubmitEditing={submit}
+          />
+          {error ? <Text style={styles.error}>{error}</Text> : null}
+          <Pressable style={styles.primary} onPress={submit} disabled={busy}>
+            <Text style={styles.primaryLabel}>{busy ? "Signing in…" : "Sign in"}</Text>
+          </Pressable>
+        </View>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
+  );
+}
+
+function TimelineScreen({
+  selecting,
+  selected,
+  libraryTick,
+  queue,
+  grouping,
+  onGroupingChange,
+  onOpen,
+  onSignOut,
+  onEnterSelect,
+  onCancelSelect,
+  onToggle,
+  onOpenSearch,
+}: {
+  selecting: boolean;
+  selected: Set<string>;
+  libraryTick: number;
+  queue: UploadItem[];
+  grouping: TimelineGrouping;
+  onGroupingChange: (value: TimelineGrouping) => void;
+  onOpen: (id: string) => void;
+  onSignOut: () => void;
+  onEnterSelect: (id?: string) => void;
+  onCancelSelect: () => void;
+  onToggle: (id: string) => void;
+  onOpenSearch: () => void;
+}) {
+  const [items, setItems] = useState<AssetView[]>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [type, setType] = useState("");
+  const [error, setError] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+  const [gridWidth, setGridWidth] = useState(0);
+  const [expandedDays, setExpandedDays] = useState<Set<string>>(new Set());
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [storageUsed, setStorageUsed] = useState<number | null>(null);
+
+  async function load(reset = true) {
+    const params = new URLSearchParams({ sort: "captured", order: "desc" });
+    if (type) params.set("type", type);
+    if (!reset && cursor) params.set("cursor", cursor);
+    const page = await api.listAssets(params);
+    setItems((current) => (reset ? page.items : [...current, ...page.items]));
+    setCursor(page.cursor);
+  }
+
+  useEffect(() => {
+    load(true).catch((err) => setError(err instanceof Error ? err.message : "Could not load timeline"));
+    const timer = setInterval(() => {
+      load(true).catch(() => undefined);
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [type, libraryTick]);
+
+  const syncing = items.some((item) => item.status === "processing");
+  const visibleItems = useMemo(
+    () => items.filter((item) => item.status !== "processing"),
+    [items],
+  );
+
+  const groups = useMemo(() => groupByCapture(visibleItems, grouping), [visibleItems, grouping]);
+
+  useEffect(() => {
+    setExpandedDays(new Set());
+  }, [grouping]);
+
+  const uploadingCount = queue.filter((item) => item.state === "waiting" || item.state === "uploading").length
+    + items.filter((item) => item.status === "processing").length;
+  const backupError = queue.some((item) => item.state === "failed")
+    || items.some((item) => item.status === "needs_attention" || item.backupStatus === "unavailable");
+  const backupState = backupError ? "error" : uploadingCount ? "uploading" : "ok";
+  const backupLabel = backupState === "error"
+    ? "Backup error"
+    : backupState === "uploading"
+      ? `Uploading ${uploadingCount}`
+      : "All backed up";
+
+  async function openAccount() {
+    setAccountOpen(true);
+    try {
+      const live = await loadAllLiveAssets();
+      setStorageUsed(live.reduce((sum, item) => sum + (item.byteSize || 0), 0));
+    } catch {
+      setStorageUsed(items.reduce((sum, item) => sum + (item.byteSize || 0), 0));
+    }
+  }
+
+  return (
+    <View style={styles.home}>
+      <ScrollView
+        contentContainerStyle={styles.homePage}
+        keyboardShouldPersistTaps="handled"
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => {
+          setRefreshing(true);
+          load(true).catch((err) => setError(err instanceof Error ? err.message : "Could not load timeline")).finally(() => setRefreshing(false));
+        }} />}
+      >
+        <View style={styles.headerRow}>
+          {selecting ? (
+            <>
+              <Text style={styles.homeTitle}>{selected.size} selected</Text>
+              <Pressable style={styles.headerTextButton} onPress={onCancelSelect} accessibilityRole="button" accessibilityLabel="Cancel selection">
+                <Text style={styles.headerTextButtonLabel}>Cancel</Text>
+              </Pressable>
+            </>
+          ) : (
+            <>
+              <Text style={styles.homeTitle}>Timeline</Text>
+              <View style={styles.headerActions}>
+                <Pressable
+                  style={styles.iconButton}
+                  onPress={onOpenSearch}
+                  accessibilityRole="button"
+                  accessibilityLabel="Search"
+                >
+                  <SearchIcon active />
+                </Pressable>
+                <Pressable
+                  style={styles.profileButton}
+                  onPress={() => openAccount().catch(() => setAccountOpen(true))}
+                  accessibilityRole="button"
+                  accessibilityLabel="Account"
+                >
+                  <ProfileIcon />
+                </Pressable>
+              </View>
+            </>
+          )}
+        </View>
+        <View style={styles.segmentTrack}>
+          {["", "photo", "video"].map((value) => (
+            <Pressable
+              key={value || "all"}
+              style={[styles.segment, type === value && styles.segmentActive]}
+              onPress={() => setType(value)}
+              accessibilityRole="button"
+              accessibilityLabel={value === "" ? "All" : value === "photo" ? "Photos" : "Videos"}
+            >
+              <Text style={[styles.segmentLabel, type === value && styles.segmentLabelActive]}>
+                {value === "" ? "All" : value === "photo" ? "Photos" : "Videos"}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+        <View style={styles.groupingRow}>
+          <GroupingToggle value={grouping} onChange={onGroupingChange} />
+        </View>
+        {error ? <Text style={styles.error}>{error}</Text> : null}
+        {syncing ? (
+          <View style={styles.syncNotice} accessibilityRole="text" accessibilityLiveRegion="polite">
+            <ActivityIndicator color={colors.copper} size="small" />
+            <Text style={styles.syncNoticeLabel}>Syncing images</Text>
+          </View>
+        ) : null}
+        <View onLayout={(event) => setGridWidth(event.nativeEvent.layout.width)}>
+          {groups.map(([key, group]) => (
+            <View key={key} style={styles.dayBlock}>
+              <View style={styles.dayHeader}>
+                <Text style={styles.dayTitle}>{groupTitle(group[0].capturedAt, grouping, key)}</Text>
+                <Text style={styles.dayCount}>{countLabel(group, type)}</Text>
+              </View>
+              <DayMosaic
+                items={group}
+                width={gridWidth}
+                expanded={expandedDays.has(key)}
+                selecting={selecting}
+                selected={selected}
+                onOpen={onOpen}
+                onToggle={onToggle}
+                onEnterSelect={onEnterSelect}
+                onExpand={() => setExpandedDays((current) => new Set(current).add(key))}
+              />
+            </View>
+          ))}
+        </View>
+        {cursor ? (
+          <Pressable style={styles.secondary} onPress={() => load(false).catch((err) => setError(err instanceof Error ? err.message : "Could not load timeline"))}>
+            <Text style={styles.secondaryLabel}>Load more</Text>
+          </Pressable>
+        ) : null}
+        {!visibleItems.length && !syncing && !error ? (
+          <Text style={styles.emptyCopy}>
+            No photos or videos yet. Tap + to upload from this phone.
+          </Text>
+        ) : null}
+      </ScrollView>
+      <Modal visible={accountOpen} transparent animationType="fade" onRequestClose={() => setAccountOpen(false)}>
+        <Pressable style={styles.modalScrim} onPress={() => setAccountOpen(false)}>
+          <Pressable style={styles.profileCard} onPress={() => undefined}>
+            <Text style={styles.profileTitle}>Account</Text>
+            <Text style={styles.profileCopy}>
+              Storage used · {storageUsed == null ? "Calculating…" : formatBytes(storageUsed)}
+            </Text>
+            <Pressable
+              style={styles.menuRow}
+              onPress={() => {
+                setAccountOpen(false);
+                onEnterSelect();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Select"
+            >
+              <Text style={styles.menuRowLabel}>Select</Text>
+            </Pressable>
+            <Pressable
+              style={styles.menuRow}
+              onPress={() => {
+                setAccountOpen(false);
+                setQueueOpen(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={backupLabel}
+            >
+              <Text style={styles.menuRowLabel}>{backupLabel}</Text>
+            </Pressable>
+            <Pressable
+              style={styles.menuRow}
+              onPress={() => {
+                setAccountOpen(false);
+                setSettingsOpen(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Settings"
+            >
+              <Text style={styles.menuRowLabel}>Settings</Text>
+            </Pressable>
+            <Pressable
+              style={styles.profileSignOut}
+              onPress={() => {
+                setAccountOpen(false);
+                onSignOut();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Sign out"
+            >
+              <Text style={styles.profileSignOutLabel}>Sign out</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+      <Modal visible={settingsOpen} transparent animationType="fade" onRequestClose={() => setSettingsOpen(false)}>
+        <Pressable style={styles.modalScrim} onPress={() => setSettingsOpen(false)}>
+          <Pressable style={styles.profileCard} onPress={() => undefined}>
+            <Text style={styles.profileTitle}>Settings</Text>
+            <Text style={styles.profileCopy}>Photo Vault keeps originals in your private library. Deleted items move to Trash on the web app and can be restored there.</Text>
+            <Pressable style={styles.profileSignOut} onPress={() => setSettingsOpen(false)} accessibilityRole="button" accessibilityLabel="Done">
+              <Text style={styles.profileSignOutLabel}>Done</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+      <Modal visible={queueOpen} transparent animationType="fade" onRequestClose={() => setQueueOpen(false)}>
+        <Pressable style={styles.modalScrim} onPress={() => setQueueOpen(false)}>
+          <Pressable style={styles.profileCard} onPress={() => undefined}>
+            <Text style={styles.profileTitle}>Upload queue</Text>
+            <Text style={styles.profileCopy}>{backupLabel}</Text>
+            {queue.length ? queue.map((item) => (
+              <Text key={item.id} style={styles.profileCopy}>
+                {item.name} · {item.state}{item.state === "uploading" ? ` ${item.percent}%` : ""}{item.error ? ` · ${item.error}` : ""}
+              </Text>
+            )) : <Text style={styles.profileCopy}>No uploads in this session.</Text>}
+            {items.filter((item) => item.status === "processing").map((item) => (
+              <Text key={item.id} style={styles.profileCopy}>{item.fileName} · processing</Text>
+            ))}
+            <Pressable style={styles.profileSignOut} onPress={() => setQueueOpen(false)} accessibilityRole="button" accessibilityLabel="Close upload queue">
+              <Text style={styles.profileSignOutLabel}>Close</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+    </View>
+  );
+}
+
+function AlbumsScreen({ libraryTick, onOpen }: { libraryTick: number; onOpen: (id: string) => void }) {
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [active, setActive] = useState<Folder | null>(null);
+  const [items, setItems] = useState<AssetView[]>([]);
+  const [error, setError] = useState("");
+  const [gridWidth, setGridWidth] = useState(0);
+  const [creating, setCreating] = useState(false);
+  const [name, setName] = useState("");
+
+  async function loadFolders() {
+    try {
+      const result = await api.listFolders();
+      setFolders(result.folders.filter((folder) => folder.id !== "UNFILED"));
+      setError("");
+    } catch (err) {
+      setFolders([]);
+      setError(err instanceof Error ? err.message : "Albums are unavailable until the vault API is updated.");
+    }
+  }
+
+  async function openFolder(folder: Folder) {
+    setActive(folder);
+    const params = new URLSearchParams({ sort: "captured", order: "desc", folderId: folder.id });
+    const page = await api.listAssets(params);
+    setItems(page.items);
+  }
+
+  useEffect(() => {
+    loadFolders().catch(() => undefined);
+  }, [libraryTick]);
+
+  async function createAlbum() {
+    if (!name.trim()) return;
+    await api.createFolder(name.trim());
+    setName("");
+    setCreating(false);
+    await loadFolders();
+  }
+
+  if (active) {
+    return (
+      <View style={styles.home}>
+        <ScrollView contentContainerStyle={styles.homePage}>
+          <Pressable style={styles.headerTextButton} onPress={() => setActive(null)} accessibilityRole="button" accessibilityLabel="Back to albums">
+            <Text style={styles.headerTextButtonLabel}>Albums</Text>
+          </Pressable>
+          <Text style={styles.homeTitle}>{active.name}</Text>
+          <View onLayout={(event) => setGridWidth(event.nativeEvent.layout.width)}>
+            <DayGrid
+              items={items}
+              width={gridWidth}
+              selecting={false}
+              selected={new Set()}
+              onOpen={onOpen}
+              onToggle={() => undefined}
+              onEnterSelect={() => undefined}
+            />
+          </View>
+          {!items.length ? <Text style={styles.emptyCopy}>No photos or videos in this album yet.</Text> : null}
+        </ScrollView>
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.home}>
+      <ScrollView contentContainerStyle={styles.homePage}>
+        <View style={styles.headerRow}>
+          <Text style={styles.homeTitle}>Albums</Text>
+          <Pressable style={styles.headerTextButton} onPress={() => setCreating(true)} accessibilityRole="button" accessibilityLabel="New album">
+            <Text style={styles.headerTextButtonLabel}>New</Text>
+          </Pressable>
+        </View>
+        {error ? <Text style={styles.error}>{error}</Text> : null}
+        {folders.map((folder) => (
+          <Pressable key={folder.id} style={styles.albumRow} onPress={() => openFolder(folder).catch((err) => setError(err instanceof Error ? err.message : "Could not open album"))} accessibilityRole="button" accessibilityLabel={folder.name}>
+            <Text style={styles.albumRowLabel}>{folder.name}</Text>
+          </Pressable>
+        ))}
+        {!folders.length && !error ? <Text style={styles.emptyCopy}>No albums yet. Create one, then add photos from Timeline.</Text> : null}
+      </ScrollView>
+      <Modal visible={creating} transparent animationType="fade" onRequestClose={() => setCreating(false)}>
+        <Pressable style={styles.modalScrim} onPress={() => setCreating(false)}>
+          <Pressable style={styles.profileCard} onPress={() => undefined}>
+            <Text style={styles.profileTitle}>New album</Text>
+            <TextInput style={styles.input} value={name} onChangeText={setName} placeholder="Album name" placeholderTextColor={colors.navySoft} />
+            <Pressable style={styles.profileSignOut} onPress={() => createAlbum().catch((err) => setError(err instanceof Error ? err.message : "Could not create album"))}>
+              <Text style={styles.profileSignOutLabel}>Create</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+    </View>
+  );
+}
+
+function SearchScreen({ libraryTick, onOpen }: { libraryTick: number; onOpen: (id: string) => void }) {
+  const [items, setItems] = useState<AssetView[]>([]);
+  const [query, setQuery] = useState("");
+  const [gridWidth, setGridWidth] = useState(0);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    loadAllLiveAssets().then(setItems).catch((err) => setError(err instanceof Error ? err.message : "Could not search"));
+  }, [libraryTick]);
+
+  const visible = useMemo(() => items.filter((item) => matchesQuery(item, query)), [items, query]);
+
+  return (
+    <View style={styles.home}>
+      <ScrollView contentContainerStyle={styles.homePage} keyboardShouldPersistTaps="handled">
+        <Text style={styles.homeTitle}>Search</Text>
+        <TextInput
+          style={styles.searchField}
+          placeholder="Search by filename, date, or label"
+          placeholderTextColor={colors.navySoft}
+          value={query}
+          onChangeText={setQuery}
+          autoCapitalize="none"
+          autoCorrect={false}
+          returnKeyType="search"
+        />
+        {error ? <Text style={styles.error}>{error}</Text> : null}
+        <View onLayout={(event) => setGridWidth(event.nativeEvent.layout.width)} style={{ marginTop: 16 }}>
+          <DayGrid
+            items={visible}
+            width={gridWidth}
+            selecting={false}
+            selected={new Set()}
+            onOpen={onOpen}
+            onToggle={() => undefined}
+            onEnterSelect={() => undefined}
+          />
+        </View>
+        {!visible.length && !error ? <Text style={styles.emptyCopy}>{query.trim() ? "No matching photos or videos." : "Search your library by filename or date."}</Text> : null}
+      </ScrollView>
+    </View>
+  );
+}
+
+function FavoritesScreen({
+  libraryTick,
+  grouping,
+  onGroupingChange,
+  onOpen,
+}: {
+  libraryTick: number;
+  grouping: TimelineGrouping;
+  onGroupingChange: (value: TimelineGrouping) => void;
+  onOpen: (id: string) => void;
+}) {
+  const [items, setItems] = useState<AssetView[]>([]);
+  const [error, setError] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+  const [gridWidth, setGridWidth] = useState(0);
+  const [expandedDays, setExpandedDays] = useState<Set<string>>(new Set());
+
+  async function load() {
+    const favorites = await loadFavoriteAssets();
+    setItems(favorites);
+    setError("");
+  }
+
+  useEffect(() => {
+    load().catch((err) => setError(err instanceof Error ? err.message : "Could not load favorites"));
+  }, [libraryTick]);
+
+  const groups = useMemo(() => groupByCapture(items, grouping), [items, grouping]);
+
+  useEffect(() => {
+    setExpandedDays(new Set());
+  }, [grouping]);
+
+  return (
+    <View style={styles.home}>
+      <ScrollView
+        contentContainerStyle={styles.homePage}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => {
+          setRefreshing(true);
+          load().catch((err) => setError(err instanceof Error ? err.message : "Could not load favorites")).finally(() => setRefreshing(false));
+        }} />}
+      >
+        <Text style={styles.homeTitle}>Favorites</Text>
+        <GroupingToggle value={grouping} onChange={onGroupingChange} />
+        {error ? <Text style={styles.error}>{error}</Text> : null}
+        <View onLayout={(event) => setGridWidth(event.nativeEvent.layout.width)}>
+          {groups.map(([key, group]) => (
+            <View key={key} style={styles.dayBlock}>
+              <View style={styles.dayHeader}>
+                <Text style={styles.dayTitle}>{groupTitle(group[0].capturedAt, grouping, key)}</Text>
+                <Text style={styles.dayCount}>{countLabel(group, "")}</Text>
+              </View>
+              <DayMosaic
+                items={group}
+                width={gridWidth}
+                expanded={expandedDays.has(key)}
+                selecting={false}
+                selected={new Set()}
+                onOpen={onOpen}
+                onToggle={() => undefined}
+                onEnterSelect={() => undefined}
+                onExpand={() => setExpandedDays((current) => new Set(current).add(key))}
+              />
+            </View>
+          ))}
+        </View>
+        {!items.length && !error ? (
+          <Text style={styles.emptyCopy}>No favorites yet. Favorite a photo or video from the viewer or select mode.</Text>
+        ) : null}
+      </ScrollView>
+    </View>
+  );
+}
+
+function AlbumPicker({ ids, onClose, onAdded }: { ids: string[]; onClose: () => void; onAdded: () => void }) {
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [error, setError] = useState("");
+  const [name, setName] = useState("");
+
+  useEffect(() => {
+    api.listFolders()
+      .then((result) => setFolders(result.folders.filter((folder) => folder.id !== "UNFILED")))
+      .catch((err) => setError(err instanceof Error ? err.message : "Albums are unavailable until the vault API is updated."));
+  }, []);
+
+  async function addTo(folderId: string) {
+    for (const id of ids) await api.setFolder(id, folderId);
+    onAdded();
+  }
+
+  async function createAndAdd() {
+    if (!name.trim()) return;
+    const created = await api.createFolder(name.trim());
+    await addTo(created.folder.id);
+  }
+
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
+      <Pressable style={styles.modalScrim} onPress={onClose}>
+        <Pressable style={styles.profileCard} onPress={() => undefined}>
+          <Text style={styles.profileTitle}>Add to album</Text>
+          {error ? <Text style={styles.error}>{error}</Text> : null}
+          {folders.map((folder) => (
+            <Pressable key={folder.id} style={styles.menuRow} onPress={() => addTo(folder.id).catch((err) => setError(err instanceof Error ? err.message : "Could not add to album"))} accessibilityRole="button" accessibilityLabel={folder.name}>
+              <Text style={styles.menuRowLabel}>{folder.name}</Text>
+            </Pressable>
+          ))}
+          {!folders.length && !error ? <Text style={styles.profileCopy}>No albums yet. Create one below.</Text> : null}
+          <TextInput style={styles.input} value={name} onChangeText={setName} placeholder="New album name" placeholderTextColor={colors.navySoft} />
+          <Pressable style={styles.secondary} onPress={() => createAndAdd().catch((err) => setError(err instanceof Error ? err.message : "Could not create album"))}>
+            <Text style={styles.secondaryLabel}>Create and add</Text>
+          </Pressable>
+          <Pressable style={styles.profileSignOut} onPress={onClose} accessibilityRole="button" accessibilityLabel="Cancel add to album">
+            <Text style={styles.profileSignOutLabel}>Cancel</Text>
+          </Pressable>
+        </Pressable>
+      </Pressable>
+    </Modal>
+  );
+}
+
+const UPLOAD_COLUMNS = 3;
+const UPLOAD_GAP = 10;
+
+type UploadGridItem = DeviceAsset | { id: string; empty: true };
+
+function isEmptyUploadTile(item: UploadGridItem): item is { id: string; empty: true } {
+  return "empty" in item;
+}
+
+const UploadTile = memo(function UploadTile({
+  item,
+  selected,
+  size,
+  onPress,
+  uploadState,
+  uploadPercent = 0,
+}: {
+  item: DeviceAsset;
+  selected: boolean;
+  size: number;
+  onPress: (id: string) => void;
+  uploadState?: UploadState;
+  uploadPercent?: number;
+}) {
+  const [displayUri, setDisplayUri] = useState(() => peekDisplayUri(item));
+  const [resolving, setResolving] = useState(() => !hasResolvedDisplayUri(item));
+
+  useEffect(() => {
+    const cached = peekDisplayUri(item);
+    if (cached || hasResolvedDisplayUri(item)) {
+      setDisplayUri(cached);
+      setResolving(false);
+      return;
+    }
+    let cancelled = false;
+    setResolving(true);
+    resolveDisplayUri(item)
+      .then((uri) => {
+        if (cancelled) return;
+        setDisplayUri(isDisplayableUri(uri) ? uri : undefined);
+        setResolving(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setDisplayUri(undefined);
+        setResolving(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [item.id]);
+
+  return (
+    <Pressable
+      style={[styles.gridTile, { width: size, height: size }, selected && styles.gridTileSelected]}
+      onPress={() => onPress(item.id)}
+      accessibilityRole="button"
+      accessibilityState={{ selected }}
+      accessibilityLabel={item.filename || "Photo"}
+    >
+      {displayUri && item.mediaType !== "video" ? <Image source={{ uri: displayUri }} style={styles.tileImage} fadeDuration={0} /> : null}
+      {displayUri && item.mediaType === "video" ? <VideoFrameThumb uri={displayUri} /> : null}
+      {resolving ? (
+        <View style={styles.tileSpinner}>
+          <ActivityIndicator color={colors.navy} size="small" />
+        </View>
+      ) : null}
+      {uploadState === "waiting" || uploadState === "uploading" ? (
+        <View style={styles.tileUploadOverlay} accessibilityLabel="Uploading">
+          <ActivityIndicator color={colors.white} size="small" />
+          <View style={styles.tileProgressTrack}>
+            <View style={[styles.tileProgressFill, { width: `${Math.max(uploadPercent, 6)}%` }]} />
+          </View>
+        </View>
+      ) : null}
+      {uploadState === "saved" || uploadState === "duplicate" ? (
+        <View style={styles.tileDoneMark} accessibilityLabel={uploadState === "duplicate" ? "Already in library" : "Uploaded"}>
+          <Text style={styles.tileDoneLabel}>✓</Text>
+        </View>
+      ) : null}
+      {uploadState === "failed" ? (
+        <View style={styles.tileFailMark} accessibilityLabel="Upload failed">
+          <Text style={styles.tileFailLabel}>!</Text>
+        </View>
+      ) : null}
+      <View style={[styles.selectDot, selected && styles.selectDotOn]}>
+        {selected ? <Text style={styles.selectDotLabel}>✓</Text> : null}
+      </View>
+      {item.mediaType === "video" ? <Text style={styles.badge}>{durationLabel(item.duration)}</Text> : null}
+    </Pressable>
+  );
+});
+
+function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (update: UploadItem[] | ((current: UploadItem[]) => UploadItem[])) => void }) {
+  const [allowed, setAllowed] = useState(false);
+  const [assets, setAssets] = useState<DeviceAsset[]>([]);
+  const [cursor, setCursor] = useState<string | undefined>();
+  const [hasNext, setHasNext] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [listWidth, setListWidth] = useState(0);
+  const [notice, setNotice] = useState("Photos and videos on this phone, including items saved from Google Photos.");
+  const [batchIds, setBatchIds] = useState<string[]>([]);
+  const [uploadPhase, setUploadPhase] = useState<"idle" | "uploading" | "done" | "failed">("idle");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const loadingRef = useRef(false);
+  const vaultNamesRef = useRef<Set<string>>(new Set());
+  const scrollIdleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tileSize = listWidth > 0 ? (listWidth - UPLOAD_GAP * (UPLOAD_COLUMNS - 1)) / UPLOAD_COLUMNS : 0;
+  const tileOuter = tileSize > 0 ? tileSize + UPLOAD_GAP : 0;
+  const uploading = uploadPhase === "uploading";
+  const batchIdSet = useMemo(() => new Set(batchIds), [batchIds]);
+  const uploadById = useMemo(() => {
+    const map = new Map<string, UploadItem>();
+    if (uploadPhase === "idle") return map;
+    for (const item of queue) {
+      if (batchIdSet.has(item.id)) map.set(item.id, item);
+    }
+    return map;
+  }, [batchIdSet, queue, uploadPhase]);
+  const batchProgress = useMemo(() => {
+    if (!batchIds.length) return 0;
+    let total = 0;
+    for (const id of batchIds) {
+      const item = uploadById.get(id);
+      if (!item) continue;
+      if (item.state === "saved" || item.state === "duplicate") total += 100;
+      else total += Math.max(0, Math.min(100, item.percent));
+    }
+    return Math.round(total / batchIds.length);
+  }, [batchIds, uploadById]);
+  const batchCounts = useMemo(() => {
+    let saved = 0;
+    let duplicate = 0;
+    let failed = 0;
+    for (const id of batchIds) {
+      const item = uploadById.get(id);
+      if (item?.state === "saved") saved += 1;
+      else if (item?.state === "duplicate") duplicate += 1;
+      else if (item?.state === "failed") failed += 1;
+    }
+    return { saved, duplicate, failed };
+  }, [batchIds, uploadById]);
+  const statusLabel = uploadPhase === "uploading"
+    ? "Uploading"
+    : uploadPhase === "failed"
+      ? (batchCounts.saved || batchCounts.duplicate ? "Some uploads failed" : "Upload failed")
+      : batchCounts.duplicate && !batchCounts.saved
+        ? "Already in library"
+        : "Uploaded";
+  const pendingLabel = `${assets.length} not in your vault yet`;
+  const selectedLabel = `${selected.size} selected`;
+  const uploadLabel = uploading
+    ? "Uploading"
+    : selected.size === 0
+      ? "Upload items"
+      : selected.size === 1
+        ? "Upload 1 item"
+        : `Upload ${selected.size} items`;
+  const allSelected = assets.length > 0 && selected.size === assets.length;
+
+  const collectPending = useCallback(async (reset: boolean, after?: string) => {
+    const vaultNames = vaultNamesRef.current;
+    const pending: DeviceAsset[] = [];
+    let nextAfter = after;
+    let nextPage = true;
+    let pages = 0;
+    while (nextPage && pending.length < (reset ? 36 : 18) && pages < 10) {
+      const page = await loadDeviceLibrary(reset && pages === 0 ? undefined : nextAfter);
+      pending.push(...page.assets.filter((asset) => !deviceAssetInVault(asset, vaultNames)));
+      nextAfter = page.endCursor;
+      nextPage = page.hasNextPage;
+      pages += 1;
+    }
+    return { pending, endCursor: nextAfter, hasNextPage: nextPage };
+  }, []);
+
+  const refresh = useCallback(async (reset = true) => {
+    if (loadingRef.current) return;
+    loadingRef.current = true;
+    if (reset) setLoading(true);
+    else setLoadingMore(true);
+    try {
+      const granted = await requestLibraryAccess();
+      setAllowed(granted);
+      if (!granted) {
+        setAssets([]);
+        setSelected(new Set());
+        setNotice("Photo library access is off. Enable it in Settings to upload from this phone.");
+        return;
+      }
+      setNotice("Photos and videos on this phone, including items saved from Google Photos.");
+      if (reset) {
+        vaultNamesRef.current = await loadVaultFileNames().catch(() => new Set<string>());
+      }
+      const page = await collectPending(reset, reset ? undefined : cursor);
+      setAssets((current) => (reset ? page.pending : [...current, ...page.pending]));
+      setCursor(page.endCursor);
+      setHasNext(page.hasNextPage);
+      if (reset) setSelected(new Set());
+    } finally {
+      loadingRef.current = false;
+      setLoading(false);
+      setLoadingMore(false);
+    }
+  }, [collectPending, cursor]);
+
+  useEffect(() => {
+    refresh(true).catch((err) => setNotice(err instanceof Error ? err.message : "Could not read the photo library"));
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollIdleTimer.current) clearTimeout(scrollIdleTimer.current);
+      setDisplayUriWorkPaused(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (uploadPhase !== "done") return;
+    const timer = setTimeout(() => {
+      setUploadPhase("idle");
+      setBatchIds([]);
+      refresh(true).catch(() => undefined);
+    }, 1800);
+    return () => clearTimeout(timer);
+  }, [refresh, uploadPhase]);
+
+  const toggle = useCallback((id: string) => {
+    hapticSelect();
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const markScrolling = useCallback(() => {
+    setDisplayUriWorkPaused(true);
+    if (scrollIdleTimer.current) clearTimeout(scrollIdleTimer.current);
+    scrollIdleTimer.current = setTimeout(() => {
+      setDisplayUriWorkPaused(false);
+    }, 140);
+  }, []);
+
+  const gridItems = useMemo<UploadGridItem[]>(() => {
+    if (!assets.length) return assets;
+    const remainder = assets.length % UPLOAD_COLUMNS;
+    if (!remainder) return assets;
+    const padded: UploadGridItem[] = [...assets];
+    for (let index = 0; index < UPLOAD_COLUMNS - remainder; index += 1) {
+      padded.push({ id: `empty-${assets.length + index}`, empty: true });
+    }
+    return padded;
+  }, [assets]);
+
+  const renderItem = useCallback(({ item }: { item: UploadGridItem }) => {
+    if (isEmptyUploadTile(item)) {
+      return <View style={[styles.gridTileEmpty, { width: tileSize, height: tileSize }]} />;
+    }
+    const queued = uploadById.get(item.id);
+    return (
+      <UploadTile
+        item={item}
+        selected={selected.has(item.id)}
+        size={tileSize}
+        onPress={toggle}
+        uploadState={queued?.state}
+        uploadPercent={queued?.percent}
+      />
+    );
+  }, [selected, tileSize, toggle, uploadById]);
+
+  const getItemLayout = useCallback((_: ArrayLike<UploadGridItem> | null | undefined, index: number) => ({
+    length: tileOuter,
+    offset: tileOuter * Math.floor(index / UPLOAD_COLUMNS),
+    index,
+  }), [tileOuter]);
+
+  function dismissUploadStatus() {
+    if (uploadPhase === "uploading") return;
+    setUploadPhase("idle");
+    setBatchIds([]);
+  }
+
+  function toggleSelectAll() {
+    if (!assets.length || uploading) return;
+    hapticSelect();
+    setSelected(allSelected ? new Set() : new Set(assets.map((asset) => asset.id)));
+  }
+
+  async function uploadSelected() {
+    if (uploading || !selected.size) return;
+    const chosen = assets.filter((asset) => selected.has(asset.id));
+    const ids = chosen.map((asset) => asset.id);
+    setBatchIds(ids);
+    setUploadPhase("uploading");
+    let failedCount = 0;
+    const uploadedNames: string[] = [];
+    try {
+      for (const asset of chosen) {
+        try {
+          const local = await resolveLocalFile(asset);
+          const item: UploadItem = {
+            id: asset.id,
+            name: local.fileName,
+            uri: local.uri,
+            type: local.contentType,
+            size: 0,
+            state: "waiting",
+            percent: 0,
+          };
+          setQueue((current) => [item, ...current.filter((entry) => entry.id !== item.id)]);
+          const result = await uploadLocalFile(item, (updated) => {
+            setQueue((current) => [updated, ...current.filter((entry) => entry.id !== updated.id)]);
+          });
+          if (result.state === "failed") failedCount += 1;
+          else uploadedNames.push(local.fileName.toLowerCase());
+        } catch (err) {
+          failedCount += 1;
+          const failed: UploadItem = {
+            id: asset.id,
+            name: asset.filename || "Photo",
+            uri: asset.uri,
+            type: "application/octet-stream",
+            size: 0,
+            state: "failed",
+            percent: 0,
+            error: err instanceof Error ? err.message : "Upload failed",
+          };
+          setQueue((current) => [failed, ...current.filter((entry) => entry.id !== failed.id)]);
+        }
+      }
+      for (const name of uploadedNames) vaultNamesRef.current.add(name);
+      setSelected(new Set());
+      setUploadPhase(failedCount ? "failed" : "done");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Upload failed");
+      setUploadPhase("failed");
+    }
+  }
+
+  return (
+    <View style={[styles.pageFlex, styles.uploadPage]}>
+      <View style={styles.headerRow}>
+        <Text style={styles.homeTitle}>Upload</Text>
+        <Pressable
+          style={styles.iconButton}
+          onPress={() => setSettingsOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Settings"
+        >
+          <GearIcon />
+        </Pressable>
+      </View>
+      <Text style={styles.uploadSubtitle}>{notice}</Text>
+      <View style={styles.uploadStatusRow}>
+        <View style={styles.uploadStatusCopy}>
+          <Text style={styles.uploadPendingCount}>{allowed ? pendingLabel : "Photo access needed"}</Text>
+          <Text style={styles.uploadSelectedCount}>{selectedLabel}</Text>
+        </View>
+        <View style={styles.uploadStatusActions}>
+          <Pressable onPress={toggleSelectAll} disabled={!assets.length || uploading} accessibilityRole="button" accessibilityLabel={allSelected ? "Deselect all" : "Select all"}>
+            <Text style={[styles.selectAllLabel, (!assets.length || uploading) && styles.selectAllDisabled]}>{allSelected ? "Deselect all" : "Select all"}</Text>
+          </Pressable>
+          <Pressable
+            style={styles.iconButton}
+            onPress={() => refresh(true).catch((err) => setNotice(err instanceof Error ? err.message : "Could not read the photo library"))}
+            accessibilityRole="button"
+            accessibilityLabel={allowed ? "Refresh library" : "Allow photo access"}
+          >
+            <RefreshGlyph />
+          </Pressable>
+        </View>
+      </View>
+      {uploadPhase !== "idle" ? (
+        <Pressable
+          style={styles.uploadStatus}
+          onPress={dismissUploadStatus}
+          disabled={uploading}
+          accessibilityRole={uploading ? "progressbar" : "button"}
+          accessibilityLabel={statusLabel}
+          accessibilityValue={{ min: 0, max: 100, now: uploadPhase === "done" ? 100 : batchProgress }}
+        >
+          {uploading ? (
+            <ActivityIndicator color={colors.navy} />
+          ) : uploadPhase === "done" ? (
+            <View style={styles.uploadDoneMark}>
+              <Text style={styles.uploadDoneLabel}>✓</Text>
+            </View>
+          ) : (
+            <View style={styles.uploadFailMark}>
+              <Text style={styles.uploadFailLabel}>!</Text>
+            </View>
+          )}
+          <View style={styles.uploadStatusBody}>
+            <Text style={[styles.uploadStatusLabel, uploadPhase === "failed" && styles.dangerLabel]}>{statusLabel}</Text>
+            <View style={styles.uploadProgressTrack}>
+              <View
+                style={[
+                  styles.uploadProgressFill,
+                  { width: `${uploadPhase === "done" ? 100 : Math.max(batchProgress, uploading ? 4 : 0)}%` },
+                  uploadPhase === "done" && styles.uploadProgressFillDone,
+                  uploadPhase === "failed" && styles.uploadProgressFillFailed,
+                ]}
+              />
+            </View>
+          </View>
+        </Pressable>
+      ) : null}
+      <View style={styles.libraryList} onLayout={(event) => setListWidth(event.nativeEvent.layout.width)}>
+        {!allowed && !loading ? (
+          <View style={styles.libraryLoading}>
+            <Pressable style={styles.primary} onPress={() => refresh(true).catch((err) => setNotice(err instanceof Error ? err.message : "Could not read the photo library"))}>
+              <Text style={styles.primaryLabel}>Allow photo access</Text>
+            </Pressable>
+          </View>
+        ) : loading || tileSize === 0 ? (
+          <View style={styles.libraryLoading}>
+            <ActivityIndicator color={colors.navy} />
+          </View>
+        ) : (
+          <FlatList
+            data={gridItems}
+            extraData={renderItem}
+            keyExtractor={(item) => item.id}
+            numColumns={UPLOAD_COLUMNS}
+            columnWrapperStyle={styles.uploadRow}
+            initialNumToRender={9}
+            maxToRenderPerBatch={6}
+            updateCellsBatchingPeriod={50}
+            windowSize={5}
+            removeClippedSubviews
+            getItemLayout={getItemLayout}
+            onScroll={markScrolling}
+            scrollEventThrottle={16}
+            onEndReachedThreshold={0.4}
+            onEndReached={() => {
+              if (hasNext && !loadingMore) refresh(false).catch(() => undefined);
+            }}
+            ListEmptyComponent={<Text style={styles.emptyCopy}>Every photo and video on this phone is already in your vault.</Text>}
+            ListFooterComponent={loadingMore ? <ActivityIndicator color={colors.navy} style={styles.libraryFooter} /> : undefined}
+            renderItem={renderItem}
+          />
+        )}
+      </View>
+      <Pressable
+        style={[styles.uploadCta, (!selected.size || uploading) && styles.uploadCtaDisabled]}
+        disabled={!selected.size || uploading}
+        onPress={() => uploadSelected().catch((err) => setNotice(err instanceof Error ? err.message : "Upload failed"))}
+        accessibilityRole="button"
+        accessibilityLabel={uploadLabel}
+      >
+        <UploadGlyph />
+        <Text style={styles.uploadCtaLabel}>{uploadLabel}</Text>
+      </Pressable>
+      <Modal visible={settingsOpen} transparent animationType="fade" onRequestClose={() => setSettingsOpen(false)}>
+        <Pressable style={styles.modalScrim} onPress={() => setSettingsOpen(false)}>
+          <Pressable style={styles.profileCard} onPress={() => undefined}>
+            <Text style={styles.profileTitle}>Settings</Text>
+            <Text style={styles.profileCopy}>Photo Vault reads photos and videos stored on this phone, including items saved from Google Photos. Cloud-only Google Photos items need to be saved to the phone first.</Text>
+            <Pressable style={styles.profileSignOut} onPress={() => setSettingsOpen(false)} accessibilityRole="button" accessibilityLabel="Done">
+              <Text style={styles.profileSignOutLabel}>Done</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+    </View>
+  );
+}
+
+function ViewerScreen({
+  id,
+  onBack,
+  onOpen,
+  onAddToAlbum,
+  onDeleted,
+  albumPicker,
+  toast,
+  onUndo,
+  onDismissToast,
+}: {
+  id: string;
+  onBack: () => void;
+  onOpen: (id: string) => void;
+  onAddToAlbum: (id: string) => void;
+  onDeleted: (id: string) => void;
+  albumPicker: ReactNode;
+  toast: { ids: string[]; message: string } | null;
+  onUndo: () => void;
+  onDismissToast: () => void;
+}) {
+  const insets = useSafeAreaInsets();
+  const stripRef = useRef<FlatList<AssetView>>(null);
+  const [asset, setAsset] = useState<AssetView | null>(null);
+  const [neighbors, setNeighbors] = useState<AssetView[]>([]);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [touchX, setTouchX] = useState<number | null>(null);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+
+  useEffect(() => {
+    api.getAsset(id).then((detail) => setAsset(detail.asset)).catch(() => undefined);
+    api.listAssets(new URLSearchParams({ sort: "captured", order: "desc" })).then((page) => setNeighbors(page.items)).catch(() => undefined);
+  }, [id]);
+
+  const index = neighbors.findIndex((item) => item.id === id);
+  useEffect(() => {
+    if (index < 0) return;
+    stripRef.current?.scrollToIndex({ index, viewPosition: 0.5, animated: true });
+  }, [index, neighbors.length]);
+
+  function go(delta: number) {
+    const next = neighbors[index + delta];
+    if (next) onOpen(next.id);
+  }
+
+  async function toggleFavorite() {
+    if (!asset) return;
+    const next = await api.setFavorite(asset.id, !asset.favorite);
+    setAsset((current) => (current ? { ...current, favorite: next.asset.favorite } : next.asset));
+  }
+
+  async function remove() {
+    hapticDelete();
+    await api.deleteAsset(id);
+    onDeleted(id);
+  }
+
+  if (!asset) {
+    return (
+      <View style={[styles.center, styles.viewer]}>
+        <StatusBar style="light" />
+        <ActivityIndicator color="#F4F6FA" />
+      </View>
+    );
+  }
+
+  const preview = mediaUrl(asset, "preview");
+  const proxy = mediaUrl(asset, "proxy");
+  const poster = mediaUrl(asset, "poster");
+  const still = preview ?? poster;
+
+  return (
+    <View style={[styles.viewer, { paddingTop: insets.top }]}>
+      <StatusBar style="light" />
+      <View style={styles.viewerHeader}>
+        <Pressable style={styles.viewerCircle} onPress={onBack} accessibilityRole="button" accessibilityLabel="Back">
+          <Text style={styles.viewerCircleLabel}>‹</Text>
+        </Pressable>
+        <View style={styles.viewerHeading}>
+          <Text style={styles.viewerDate}>{viewerDateLabel(asset.capturedAt)}</Text>
+          <Text style={styles.viewerTime}>{viewerTimeLabel(asset.capturedAt)}</Text>
+        </View>
+        <Pressable style={styles.viewerCircle} onPress={() => setMoreOpen(true)} accessibilityRole="button" accessibilityLabel="More">
+          <Text style={styles.viewerMoreLabel}>···</Text>
+        </Pressable>
+      </View>
+      <View
+        style={styles.stage}
+        onLayout={(event) => setStageSize({ width: event.nativeEvent.layout.width, height: event.nativeEvent.layout.height })}
+        onTouchStart={(event) => setTouchX(event.nativeEvent.pageX)}
+        onTouchEnd={(event) => {
+          if (touchX == null) return;
+          const dx = event.nativeEvent.pageX - touchX;
+          setTouchX(null);
+          if (dx > 40) go(-1);
+          if (dx < -40) go(1);
+        }}
+      >
+        {asset.type === "video" && proxy ? (
+          <VideoStage uri={proxy} />
+        ) : still && stageSize.width > 0 ? (
+          <ScrollView
+            style={styles.stageMedia}
+            contentContainerStyle={styles.stageZoom}
+            maximumZoomScale={4}
+            minimumZoomScale={1}
+            centerContent
+            bouncesZoom
+            showsHorizontalScrollIndicator={false}
+            showsVerticalScrollIndicator={false}
+          >
+            <Image source={{ uri: still }} style={{ width: stageSize.width, height: stageSize.height }} resizeMode="contain" />
+          </ScrollView>
+        ) : (
+          <View style={styles.placeholder}>
+            <Text style={styles.placeholderLabel}>{tilePlaceholderLabel(asset) ?? "Preview unavailable"}</Text>
+          </View>
+        )}
+      </View>
+      <View style={styles.viewerStripWrap}>
+        <FlatList
+          ref={stripRef}
+          data={neighbors}
+          horizontal
+          keyExtractor={(item) => item.id}
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.viewerStrip}
+          getItemLayout={(_, itemIndex) => ({ length: 52, offset: 52 * itemIndex, index: itemIndex })}
+          onScrollToIndexFailed={() => undefined}
+          renderItem={({ item }) => {
+            const thumb = tileStillUrl(item);
+            const proxy = item.type === "video" ? mediaUrl(item, "proxy") : null;
+            const active = item.id === asset.id;
+            return (
+              <Pressable
+                onPress={() => onOpen(item.id)}
+                accessibilityRole="button"
+                accessibilityLabel={item.fileName}
+                style={[styles.viewerThumb, active && styles.viewerThumbActive]}
+              >
+                {thumb ? <Image source={{ uri: thumb }} style={styles.tileImage} /> : proxy ? <VideoFrameThumb uri={proxy} /> : <View style={styles.viewerThumbEmpty} />}
+              </Pressable>
+            );
+          }}
+        />
+        <Text style={styles.viewerHint}>Swipe for next, pinch to zoom</Text>
+      </View>
+      <View style={[styles.viewerToolbar, { paddingBottom: Math.max(insets.bottom, 12) }]}>
+        <ViewerTool
+          label={asset.favorite ? "Favorited" : "Favorite"}
+          glyph={asset.favorite ? "♥" : "♡"}
+          onPress={() => toggleFavorite().catch((err) => setNotice(err instanceof Error ? err.message : "Could not update favorite"))}
+        />
+        <ViewerTool label="Album" glyph="▣" onPress={() => onAddToAlbum(asset.id)} />
+        <ViewerTool label="Share" glyph="↑" onPress={() => shareAsset(asset).catch((err) => setNotice(err instanceof Error ? err.message : "Could not share"))} />
+        <ViewerTool label="Info" glyph="i" onPress={() => setInfoOpen(true)} />
+        <ViewerTool label="Delete" glyph="⌫" danger onPress={() => remove().catch(() => undefined)} />
+      </View>
+      {notice ? <Text style={[styles.viewerNotice, { bottom: 78 + insets.bottom }]}>{notice}</Text> : null}
+      <Modal visible={infoOpen} transparent animationType="fade" onRequestClose={() => setInfoOpen(false)}>
+        <Pressable style={styles.modalScrim} onPress={() => setInfoOpen(false)}>
+          <Pressable style={styles.profileCard} onPress={() => undefined}>
+            <Text style={styles.profileTitle}>Info</Text>
+            <Text style={styles.profileCopy}>Date taken · {takenLabel(asset)}</Text>
+            <Text style={styles.profileCopy}>File size · {formatBytes(asset.byteSize)}</Text>
+            <Text style={styles.profileCopy}>
+              Dimensions · {asset.width && asset.height ? `${asset.width} × ${asset.height}` : "Unknown"}
+            </Text>
+            {locationLabel(asset) ? <Text style={styles.profileCopy}>Location · {locationLabel(asset)}</Text> : null}
+            <Text style={styles.profileCopy}>AI scan · {scanStatusLabel(asset)}</Text>
+            {asset.scan?.note ? <Text style={styles.profileCopy}>{asset.scan.note}</Text> : null}
+            {asset.scan?.status === "failed" && asset.scan.error ? <Text style={styles.profileCopy}>Scan error · {asset.scan.error}</Text> : null}
+            {asset.scan?.status === "ready" ? (
+              <>
+                <Text style={styles.profileCopy}>Labels · {asset.scan.labels.length ? asset.scan.labels.map((item) => `${item.name} (${Math.round(item.confidence)}%)`).join(", ") : "None"}</Text>
+                <Text style={styles.profileCopy}>Objects · {asset.scan.objects.length ? asset.scan.objects.map((item) => `${item.name} (${Math.round(item.confidence)}%)`).join(", ") : "None"}</Text>
+                <Text style={styles.profileCopy}>Text · {asset.scan.text.length ? asset.scan.text.map((item) => `${item.text} (${Math.round(item.confidence)}%)`).join(", ") : "None"}</Text>
+              </>
+            ) : null}
+            {asset.hasDuplicates ? <Text style={styles.profileCopy}>Duplicates · {asset.duplicateCount} extra {asset.duplicateCount === 1 ? "copy" : "copies"} stored</Text> : null}
+            <Pressable style={styles.profileSignOut} onPress={() => setInfoOpen(false)} accessibilityRole="button" accessibilityLabel="Close info">
+              <Text style={styles.profileSignOutLabel}>Close</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+      <Modal visible={moreOpen} transparent animationType="fade" onRequestClose={() => setMoreOpen(false)}>
+        <Pressable style={styles.modalScrim} onPress={() => setMoreOpen(false)}>
+          <Pressable style={styles.profileCard} onPress={() => undefined}>
+            <Text style={styles.profileTitle}>Photo</Text>
+            <Pressable
+              style={styles.viewerMoreItem}
+              onPress={() => {
+                setMoreOpen(false);
+                saveAssetToDevice(asset).catch((err) => setNotice(err instanceof Error ? err.message : "Could not save"));
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Save to device"
+            >
+              <Text style={styles.profileCopy}>Save to this device</Text>
+            </Pressable>
+            <Pressable
+              style={styles.viewerMoreItem}
+              onPress={() => {
+                setMoreOpen(false);
+                setInfoOpen(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Info"
+            >
+              <Text style={styles.profileCopy}>Info</Text>
+            </Pressable>
+            <Pressable style={styles.profileSignOut} onPress={() => setMoreOpen(false)} accessibilityRole="button" accessibilityLabel="Close menu">
+              <Text style={styles.profileSignOutLabel}>Close</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+      {albumPicker}
+      {toast ? (
+        <View style={[styles.toast, { bottom: 24 + insets.bottom }]}>
+          <Text style={styles.toastCopy}>{toast.message}</Text>
+          {toast.ids.length ? (
+            <Pressable onPress={onUndo} accessibilityRole="button" accessibilityLabel="Undo delete">
+              <Text style={styles.toastAction}>Undo</Text>
+            </Pressable>
+          ) : null}
+          <Pressable onPress={onDismissToast} accessibilityRole="button" accessibilityLabel="Dismiss">
+            <Text style={styles.toastAction}>OK</Text>
+          </Pressable>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function ViewerTool({ label, glyph, onPress, danger }: { label: string; glyph: string; onPress: () => void; danger?: boolean }) {
+  return (
+    <Pressable style={styles.viewerTool} onPress={onPress} accessibilityRole="button" accessibilityLabel={label}>
+      <Text style={[styles.viewerToolGlyph, danger && styles.viewerToolDanger]}>{glyph}</Text>
+      <Text style={[styles.viewerToolLabel, danger && styles.viewerToolDanger]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+const styles = StyleSheet.create({
+  shell: { flex: 1, backgroundColor: colors.white },
+  body: { flex: 1 },
+  page: { padding: 16, paddingBottom: 32 },
+  pageFlex: { flex: 1, paddingHorizontal: 20, paddingTop: 8, paddingBottom: 8 },
+  uploadPage: { backgroundColor: colors.white },
+  home: { flex: 1, backgroundColor: colors.white },
+  homePage: { paddingHorizontal: 20, paddingTop: 8, paddingBottom: 48 },
+  headerRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", minHeight: 44 },
+  headerActions: { flexDirection: "row", alignItems: "center", gap: 8 },
+  homeTitle: { fontSize: 34, color: colors.navy, fontWeight: "800", flexShrink: 1 },
+  headerTextButton: { minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", paddingHorizontal: 8 },
+  headerTextButtonLabel: { color: colors.navy, fontWeight: "700", fontSize: 16 },
+  iconButton: { minWidth: 44, minHeight: 44, borderRadius: 22, backgroundColor: colors.track, alignItems: "center", justifyContent: "center" },
+  profileButton: { minWidth: 44, minHeight: 44, borderRadius: 22, backgroundColor: colors.navy, alignItems: "center", justifyContent: "center" },
+  searchIcon: { width: 18, height: 18 },
+  searchLens: { width: 12, height: 12, borderRadius: 6, borderWidth: 2, borderColor: colors.navy },
+  searchHandle: { position: "absolute", width: 7, height: 2, backgroundColor: colors.navy, right: 0, bottom: 2, transform: [{ rotate: "45deg" }] },
+  profileGlyph: { alignItems: "center", justifyContent: "center" },
+  profileHead: { width: 10, height: 10, borderRadius: 5, backgroundColor: colors.white, marginBottom: 2 },
+  profileBody: { width: 16, height: 8, borderTopLeftRadius: 8, borderTopRightRadius: 8, backgroundColor: colors.white },
+  backupGlyph: { width: 22, height: 18, alignItems: "center", justifyContent: "center" },
+  backupCloud: { width: 18, height: 12, borderRadius: 8, borderWidth: 1.5 },
+  backupMark: { position: "absolute", fontSize: 10, fontWeight: "800" },
+  backupCount: { position: "absolute", right: 2, top: 2, color: colors.copper, fontSize: 10, fontWeight: "800" },
+  searchField: { marginTop: 12, borderRadius: 14, backgroundColor: colors.track, paddingHorizontal: 14, paddingVertical: 12, color: colors.navy, fontSize: 16, minHeight: 44 },
+  segmentTrack: { flexDirection: "row", backgroundColor: colors.track, borderRadius: 999, padding: 4, minHeight: 44, marginTop: 16 },
+  groupingTrack: { marginTop: 12, flexDirection: "row", alignSelf: "flex-end", backgroundColor: colors.track, borderRadius: 999, padding: 3, gap: 2 },
+  groupingRow: { marginTop: 8, alignItems: "flex-end" },
+  groupingChip: { minHeight: 32, paddingHorizontal: 12, borderRadius: 999, alignItems: "center", justifyContent: "center" },
+  groupingChipActive: { backgroundColor: colors.navy },
+  groupingChipLabel: { color: colors.navySoft, fontWeight: "600", fontSize: 13 },
+  groupingChipLabelActive: { color: colors.white },
+  gearIcon: { width: 18, height: 18, alignItems: "center", justifyContent: "center" },
+  gearRing: { width: 14, height: 14, borderRadius: 7, borderWidth: 2, borderColor: colors.navy },
+  gearHub: { position: "absolute", width: 5, height: 5, borderRadius: 2.5, backgroundColor: colors.navy },
+  refreshIcon: { width: 18, height: 18, alignItems: "center", justifyContent: "center" },
+  refreshArc: { width: 13, height: 13, borderRadius: 7, borderWidth: 2, borderColor: colors.navy, borderTopColor: "transparent" },
+  refreshHead: { position: "absolute", top: 1, right: 2, width: 0, height: 0, borderLeftWidth: 3.5, borderRightWidth: 3.5, borderBottomWidth: 5, borderLeftColor: "transparent", borderRightColor: "transparent", borderBottomColor: colors.navy, transform: [{ rotate: "40deg" }] },
+  uploadGlyph: { width: 16, height: 16, alignItems: "center", justifyContent: "center" },
+  uploadGlyphStem: { width: 2, height: 8, backgroundColor: colors.white, borderRadius: 1 },
+  uploadGlyphHead: { position: "absolute", top: 1, width: 8, height: 8, borderLeftWidth: 2, borderTopWidth: 2, borderColor: colors.white, transform: [{ rotate: "45deg" }] },
+  uploadGlyphBase: { position: "absolute", bottom: 1, width: 12, height: 2, backgroundColor: colors.white, borderRadius: 1 },
+  segment: { flex: 1, alignItems: "center", justifyContent: "center", minHeight: 44, borderRadius: 999 },
+  segmentActive: { backgroundColor: colors.navy },
+  segmentLabel: { color: colors.navySoft, fontWeight: "600" },
+  segmentLabelActive: { color: colors.white },
+  dayHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 },
+  dayCount: { color: colors.navySoft, fontSize: 13 },
+  emptyCopy: { color: colors.navySoft, marginTop: 16 },
+  mosaicTile: { backgroundColor: colors.tileBlue, overflow: "hidden", borderRadius: 16 },
+  mosaicRow: { flexDirection: "row", gap: MOSAIC_GAP },
+  mosaicWrap: { flexDirection: "row", flexWrap: "wrap", gap: MOSAIC_GAP },
+  overflowBadge: { position: "absolute", right: 8, bottom: 8, backgroundColor: "rgba(28,43,74,0.88)", borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
+  overflowLabel: { color: colors.white, fontSize: 12, fontWeight: "700" },
+  dayGrid: { flexDirection: "row", flexWrap: "wrap", gap: GRID_GAP },
+  checkMark: { position: "absolute", top: 8, left: 8, width: 24, height: 24, borderRadius: 12, borderWidth: 2, borderColor: colors.white, backgroundColor: "rgba(28,43,74,0.28)", alignItems: "center", justifyContent: "center" },
+  checkMarkOn: { backgroundColor: colors.navy },
+  checkMarkLabel: { color: colors.white, fontWeight: "800", fontSize: 13 },
+  favoriteBadge: { position: "absolute", top: 8, right: 8, color: colors.white, fontSize: 14 },
+  modalScrim: { flex: 1, backgroundColor: "rgba(16,24,40,0.35)", justifyContent: "flex-end", padding: 20 },
+  profileCard: { backgroundColor: colors.white, borderRadius: 20, padding: 20, gap: 8 },
+  profileTitle: { fontSize: 22, color: colors.navy, fontWeight: "700" },
+  profileCopy: { color: colors.navySoft },
+  menuRow: { minHeight: 44, justifyContent: "center" },
+  menuRowLabel: { color: colors.navy, fontSize: 17, fontWeight: "600" },
+  profileSignOut: { marginTop: 8, backgroundColor: colors.navy, borderRadius: 999, minHeight: 44, alignItems: "center", justifyContent: "center" },
+  profileSignOutLabel: { color: colors.white, fontWeight: "700" },
+  tabBar: { flexDirection: "row", alignItems: "flex-end", borderTopWidth: 1, borderTopColor: colors.hairline, backgroundColor: colors.white, paddingTop: 10, minHeight: 64 },
+  tabItem: { flex: 1, alignItems: "center", justifyContent: "center", gap: 4, minHeight: 44, paddingBottom: 4 },
+  tabCenter: { width: 88, alignItems: "center", justifyContent: "flex-end" },
+  uploadFab: { width: 64, height: 64, borderRadius: 32, backgroundColor: colors.navy, alignItems: "center", justifyContent: "center", marginTop: -30, borderWidth: 4, borderColor: colors.white, shadowColor: "#1C2B4A", shadowOpacity: 0.18, shadowRadius: 10, shadowOffset: { width: 0, height: 4 }, elevation: 4 },
+  uploadFabActive: { borderColor: "#D5DCE8", borderWidth: 5 },
+  uploadFabLabel: { color: colors.white, fontSize: 34, lineHeight: 36, fontWeight: "400" },
+  timelineGlyph: { width: 18, height: 18, flexDirection: "row", flexWrap: "wrap", gap: 3 },
+  timelineGlyphCell: { width: 7, height: 7, borderRadius: 2, borderWidth: 1.5 },
+  albumsGlyph: { width: 18, height: 16, borderWidth: 1.5, borderRadius: 3, alignItems: "center", justifyContent: "center" },
+  albumsGlyphInner: { width: 10, height: 8, borderWidth: 1.5, borderRadius: 2 },
+  favoritesGlyph: { fontSize: 16, lineHeight: 18, fontWeight: "700" },
+  actionBar: { flexDirection: "row", borderTopWidth: 1, borderTopColor: colors.hairline, backgroundColor: colors.white, paddingTop: 8, paddingHorizontal: 8 },
+  actionBarButton: { flex: 1, minHeight: 44, alignItems: "center", justifyContent: "center", paddingHorizontal: 4 },
+  actionBarLabel: { color: colors.navy, fontWeight: "700", fontSize: 12, textAlign: "center" },
+  albumRow: { minHeight: 52, justifyContent: "center", borderBottomWidth: 1, borderBottomColor: colors.hairline },
+  albumRowLabel: { color: colors.navy, fontSize: 18, fontWeight: "600" },
+  center: { flex: 1, backgroundColor: colors.paper, alignItems: "center", justifyContent: "center", padding: 20 },
+  cardWrap: { width: "100%" },
+  card: { width: "100%", backgroundColor: colors.surface, borderRadius: 20, padding: 20, gap: 8 },
+  title: { fontSize: 32, color: colors.ink, fontWeight: "600" },
+  dayTitle: { fontSize: 20, color: colors.navy, fontWeight: "700" },
+  muted: { color: colors.muted, marginTop: 4 },
+  label: { color: colors.ink, marginTop: 8 },
+  input: { borderWidth: 1, borderColor: colors.line, borderRadius: 12, padding: 12, backgroundColor: "#fff", minHeight: 44 },
+  error: { color: colors.danger, marginTop: 8 },
+  primary: { backgroundColor: colors.espresso, borderRadius: 999, minHeight: 44, paddingHorizontal: 16, alignItems: "center", justifyContent: "center", marginTop: 12 },
+  primaryLabel: { color: "#fff", fontWeight: "600" },
+  secondary: { borderWidth: 1, borderColor: colors.line, borderRadius: 999, minHeight: 44, paddingHorizontal: 14, backgroundColor: colors.surface, alignItems: "center", justifyContent: "center" },
+  secondaryLabel: { color: colors.ink },
+  dangerLabel: { color: colors.danger },
+  row: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  chips: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginVertical: 12 },
+  uploadSubtitle: { color: colors.navySoft, marginTop: 8, fontSize: 15, lineHeight: 21 },
+  uploadStatusRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginTop: 18, marginBottom: 14, gap: 12 },
+  uploadStatusCopy: { flex: 1, gap: 2 },
+  uploadPendingCount: { color: colors.navy, fontWeight: "800", fontSize: 16 },
+  uploadSelectedCount: { color: colors.navySoft, fontSize: 13 },
+  uploadStatusActions: { flexDirection: "row", alignItems: "center", gap: 10 },
+  selectAllLabel: { color: colors.navy, fontWeight: "700", fontSize: 15 },
+  selectAllDisabled: { opacity: 0.4 },
+  uploadCta: { marginTop: 12, marginBottom: 8, backgroundColor: colors.navy, borderRadius: 999, minHeight: 54, paddingHorizontal: 18, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 10 },
+  uploadCtaDisabled: { opacity: 0.45 },
+  uploadCtaLabel: { color: colors.white, fontWeight: "700", fontSize: 17 },
+  uploadRow: { gap: UPLOAD_GAP, marginBottom: UPLOAD_GAP },
+  uploadActions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginVertical: 12 },
+  uploadPrimary: { backgroundColor: colors.espresso, borderRadius: 999, minHeight: 44, paddingHorizontal: 16, paddingVertical: 10, alignItems: "center", justifyContent: "center" },
+  uploadSecondary: { borderWidth: 1, borderColor: colors.line, borderRadius: 999, minHeight: 44, paddingHorizontal: 16, paddingVertical: 10, backgroundColor: colors.surface, alignItems: "center", justifyContent: "center" },
+  uploadSecondaryDisabled: { opacity: 0.55 },
+  uploadStatus: { flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 12, minHeight: 44 },
+  uploadStatusBody: { flex: 1, gap: 8 },
+  uploadStatusLabel: { color: colors.navy, fontWeight: "700", fontSize: 15 },
+  uploadProgressTrack: { height: 8, borderRadius: 999, backgroundColor: colors.track, overflow: "hidden" },
+  uploadProgressFill: { height: "100%", borderRadius: 999, backgroundColor: colors.copper },
+  uploadProgressFillDone: { backgroundColor: colors.forest },
+  uploadProgressFillFailed: { backgroundColor: colors.danger },
+  uploadDoneMark: { width: 28, height: 28, borderRadius: 14, backgroundColor: colors.forest, alignItems: "center", justifyContent: "center" },
+  uploadDoneLabel: { color: colors.white, fontWeight: "800", fontSize: 16 },
+  uploadFailMark: { width: 28, height: 28, borderRadius: 14, backgroundColor: colors.danger, alignItems: "center", justifyContent: "center" },
+  uploadFailLabel: { color: colors.white, fontWeight: "800", fontSize: 16 },
+  syncNotice: { flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: 8, marginTop: 12, paddingVertical: 8, paddingHorizontal: 14, borderRadius: 999, borderWidth: 1, borderColor: colors.line, backgroundColor: colors.surface },
+  syncNoticeLabel: { color: colors.ink, fontSize: 14, fontWeight: "600" },
+  dayBlock: { marginTop: 22 },
+  libraryList: { flex: 1 },
+  gridTile: { backgroundColor: colors.placeholder, overflow: "hidden", borderRadius: 16, borderWidth: 2, borderColor: "transparent" },
+  gridTileSelected: { borderColor: colors.navy },
+  gridTileEmpty: { },
+  tileImage: { width: "100%", height: "100%" },
+  tilePlaceholder: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", padding: 6, backgroundColor: colors.tileBlue },
+  tileSpinner: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", backgroundColor: colors.placeholder },
+  tileUploadOverlay: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(28,43,74,0.45)" },
+  tileProgressTrack: { position: "absolute", left: 6, right: 6, bottom: 6, height: 4, borderRadius: 999, backgroundColor: "rgba(255,255,255,0.35)", overflow: "hidden" },
+  tileProgressFill: { height: "100%", backgroundColor: colors.copper },
+  tileDoneMark: { position: "absolute", right: 6, top: 6, width: 22, height: 22, borderRadius: 11, backgroundColor: colors.forest, alignItems: "center", justifyContent: "center" },
+  tileDoneLabel: { color: colors.white, fontWeight: "800", fontSize: 12 },
+  tileFailMark: { position: "absolute", right: 6, top: 6, width: 22, height: 22, borderRadius: 11, backgroundColor: colors.danger, alignItems: "center", justifyContent: "center" },
+  tileFailLabel: { color: colors.white, fontWeight: "800", fontSize: 13 },
+  libraryLoading: { flex: 1, alignItems: "center", justifyContent: "center" },
+  libraryFooter: { marginVertical: 12 },
+  tileNote: { color: colors.ink, fontSize: 11, fontWeight: "600", textAlign: "center" },
+  badge: { position: "absolute", right: 4, bottom: 4, color: "#fff", backgroundColor: "rgba(42,36,32,0.82)", paddingHorizontal: 4, fontSize: 11 },
+  selectDot: { position: "absolute", top: 8, left: 8, width: 22, height: 22, borderRadius: 11, borderWidth: 2, borderColor: colors.white, backgroundColor: "rgba(255,255,255,0.28)", alignItems: "center", justifyContent: "center" },
+  selectDotOn: { backgroundColor: colors.navy, borderColor: colors.navy },
+  selectDotLabel: { color: colors.white, fontWeight: "800", fontSize: 12 },
+  tabLabel: { color: colors.navySoft, fontSize: 11 },
+  tabLabelActive: { color: colors.navy, fontWeight: "700" },
+  viewer: { flex: 1, backgroundColor: "#16181D" },
+  viewerText: { color: "#F7F8FA" },
+  viewerHeader: { minHeight: 56, paddingHorizontal: 16, flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  viewerHeading: { flex: 1, alignItems: "center", paddingHorizontal: 8 },
+  viewerDate: { color: "#F4F6FA", fontSize: 17, fontWeight: "700" },
+  viewerTime: { color: "#9AA3B2", fontSize: 13, marginTop: 2 },
+  viewerCircle: { width: 36, height: 36, borderRadius: 18, backgroundColor: "#2A2E36", alignItems: "center", justifyContent: "center" },
+  viewerCircleLabel: { color: "#F4F6FA", fontSize: 28, lineHeight: 30, marginTop: -2 },
+  viewerMoreLabel: { color: "#F4F6FA", fontSize: 18, fontWeight: "700", letterSpacing: 1 },
+  stage: { flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: "#1B1E24" },
+  stageMedia: { width: "100%", height: "100%" },
+  stageZoom: { flexGrow: 1, alignItems: "center", justifyContent: "center" },
+  placeholder: { width: 220, height: 220, backgroundColor: "#2A3140", alignItems: "center", justifyContent: "center", padding: 16 },
+  placeholderLabel: { color: "#D5DCE8", fontSize: 16, fontWeight: "600", textAlign: "center" },
+  viewerStripWrap: { paddingTop: 12, paddingBottom: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: "#2A2E36" },
+  viewerStrip: { paddingHorizontal: 16, gap: 8, alignItems: "center" },
+  viewerThumb: { width: 44, height: 44, borderRadius: 8, overflow: "hidden", backgroundColor: "#2A3140", borderWidth: 2, borderColor: "transparent" },
+  viewerThumbActive: { borderColor: "#F4F6FA" },
+  viewerThumbEmpty: { flex: 1, backgroundColor: "#3A4252" },
+  viewerHint: { color: "#9AA3B2", fontSize: 12, textAlign: "center", marginTop: 10 },
+  viewerToolbar: { flexDirection: "row", justifyContent: "space-around", alignItems: "flex-start", paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: "#2A2E36" },
+  viewerTool: { minWidth: 64, minHeight: 52, alignItems: "center", justifyContent: "center", gap: 4 },
+  viewerToolGlyph: { color: "#F4F6FA", fontSize: 20, lineHeight: 22 },
+  viewerToolLabel: { color: "#F4F6FA", fontSize: 11, fontWeight: "600" },
+  viewerToolDanger: { color: "#E07A6A" },
+  viewerNotice: { position: "absolute", left: 16, right: 16, color: "#E07A6A", textAlign: "center" },
+  viewerMoreItem: { minHeight: 44, justifyContent: "center" },
+  toast: { position: "absolute", left: 16, right: 16, backgroundColor: colors.espresso, borderRadius: 12, padding: 14, flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  toastCopy: { color: "#f7f1e8", flex: 1, paddingRight: 12 },
+  toastAction: { color: "#D5DCE8", fontWeight: "600" },
+  toastActionHit: { minHeight: 44, minWidth: 44, alignItems: "center", justifyContent: "center" },
+});

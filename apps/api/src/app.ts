@@ -16,6 +16,7 @@ import {
 import type { Catalog } from "./catalog.js";
 import { newAsset } from "./catalog.js";
 import { cookieHeaders, clearCookieHeaders, signMediaCookies, type SignedCookieSet } from "./cookies.js";
+import { attachExactDuplicate, promoteDuplicateIfNeeded } from "./duplicates.js";
 import { partCount, type CompletedPart, type ObjectStore } from "./s3.js";
 
 export interface AppConfig {
@@ -69,12 +70,20 @@ export class VaultApp {
     if (req.method === "POST" && abort) return this.abortUpload(abort[1]);
 
     if (req.method === "GET" && /\/assets$/.test(path)) return this.listAssets(req.query);
+    const duplicates = path.match(/\/assets\/([^/]+)\/duplicates$/);
+    if (req.method === "GET" && duplicates) return this.getDuplicates(duplicates[1]);
     const assetGet = path.match(/\/assets\/([^/]+)$/);
     if (req.method === "GET" && assetGet) return this.getAsset(assetGet[1]);
     const del = path.match(/\/assets\/([^/]+)\/delete$/);
     if (req.method === "POST" && del) return this.deleteAsset(del[1]);
     const restore = path.match(/\/assets\/([^/]+)\/restore$/);
     if (req.method === "POST" && restore) return this.restoreAsset(restore[1]);
+    const favorite = path.match(/\/assets\/([^/]+)\/favorite$/);
+    if (req.method === "POST" && favorite) return this.setFavorite(favorite[1], req.body);
+    const folderMove = path.match(/\/assets\/([^/]+)\/folder$/);
+    if (req.method === "POST" && folderMove) return this.setFolder(folderMove[1], req.body);
+    if (req.method === "GET" && path.endsWith("/folders")) return this.listFolders();
+    if (req.method === "POST" && path.endsWith("/folders")) return this.createFolder(req.body);
     if (req.method === "GET" && path.endsWith("/trash")) return this.listTrash(req.query);
 
     if (req.method === "POST" && path.endsWith("/session/media-cookies")) return this.mediaCookies();
@@ -101,9 +110,6 @@ export class VaultApp {
     };
     const sha256 = String(input.sha256 ?? "").toLowerCase();
     if (!/^[a-f0-9]{64}$/.test(sha256)) return { status: 400, body: { error: "sha256 required" } };
-    const existing = await this.catalog.getHash(sha256);
-    if (existing) return { status: 409, body: { error: "duplicate", assetId: existing.assetId } };
-
     const fileName = String(input.fileName ?? "upload.bin");
     const contentType = String(input.contentType ?? "application/octet-stream");
     const byteSize = Number(input.byteSize ?? 0);
@@ -150,13 +156,6 @@ export class VaultApp {
     const session = await this.catalog.getUpload(sessionId);
     if (!session) return { status: 404, body: { error: "upload not found" } };
     const sha256 = String(session.sha256);
-    const existing = await this.catalog.getHash(sha256);
-    if (existing) {
-      await this.store.abortMultipart(String(session.originalKey), String(session.uploadId));
-      await this.catalog.deleteUpload(sessionId);
-      return { status: 409, body: { error: "duplicate", assetId: existing.assetId } };
-    }
-
     const parts = ((body as { parts?: CompletedPart[] })?.parts ?? []) as CompletedPart[];
     try {
       await this.store.completeMultipart(String(session.originalKey), String(session.uploadId), parts);
@@ -165,11 +164,6 @@ export class VaultApp {
         return { status: 409, body: { error: "original already exists" } };
       }
       throw error;
-    }
-
-    const lock = await this.catalog.putHashLock(sha256, String(session.assetId));
-    if (lock === "exists") {
-      return { status: 409, body: { error: "duplicate" } };
     }
 
     const uploadedAt = String(session.uploadedAt);
@@ -185,9 +179,9 @@ export class VaultApp {
       contentType: String(session.contentType),
       ext: String(session.ext),
     });
-    await this.catalog.putAsset(asset);
+    const stored = await attachExactDuplicate(this.catalog, asset);
     await this.catalog.deleteUpload(sessionId);
-    return { status: 200, body: { asset: this.toView(asset) } };
+    return { status: 200, body: { asset: this.toView(stored), duplicate: Boolean(stored.duplicateOf) } };
   }
 
   private async resumeParts(sessionId: string): Promise<HttpResponse> {
@@ -220,6 +214,9 @@ export class VaultApp {
     const sort = (query.sort === "uploaded" ? "uploaded" : "captured") as TimelineSort;
     const order = query.order === "asc" ? "asc" : "desc";
     const type = query.type === "photo" || query.type === "video" ? query.type : "";
+    const favorite = query.favorite === "true" || query.favorite === "1";
+    const folderId = query.folderId?.trim() || undefined;
+    const includeDuplicates = query.includeDuplicates === "true" || query.includeDuplicates === "1";
     const result = await this.catalog.list({
       sort,
       order: order as SortOrder,
@@ -227,11 +224,15 @@ export class VaultApp {
       scope: "LIVE",
       cursor: decodeCursor(query.cursor),
       limit: PAGE_SIZE,
+      favorite,
+      folderId,
+      query: query.q,
+      includeDuplicates,
     });
     return {
       status: 200,
       body: {
-        items: result.items.map((asset) => this.toView(asset)),
+        items: await Promise.all(result.items.map((asset) => this.toSignedView(asset))),
         cursor: encodeCursor(result.lastKey),
       },
     };
@@ -240,14 +241,32 @@ export class VaultApp {
   private async getAsset(id: string): Promise<HttpResponse> {
     const asset = await this.catalog.getAsset(id);
     if (!asset) return { status: 404, body: { error: "not found" } };
-    const view = this.toView(asset);
+    const view = await this.toSignedView(asset);
     view.originalUrl = await this.store.presignGet(asset.originalKey, 60);
     return { status: 200, body: { asset: view } };
+  }
+
+  private async getDuplicates(id: string): Promise<HttpResponse> {
+    const asset = await this.catalog.getAsset(id);
+    if (!asset) return { status: 404, body: { error: "not found" } };
+    const canonicalId = asset.canonicalId || asset.id;
+    const canonical = (await this.catalog.getAsset(canonicalId)) ?? asset;
+    const duplicates = await this.catalog.listDuplicates(canonicalId);
+    return {
+      status: 200,
+      body: {
+        canonical: await this.toSignedView(canonical),
+        duplicates: await Promise.all(duplicates.map((item) => this.toSignedView(item))),
+        hasDuplicates: Boolean(canonical.hasDuplicates || duplicates.length),
+        duplicateCount: duplicates.filter((item) => !item.deletedAt).length,
+      },
+    };
   }
 
   private async deleteAsset(id: string): Promise<HttpResponse> {
     const asset = await this.catalog.softDelete(id, new Date().toISOString());
     if (!asset) return { status: 404, body: { error: "not found" } };
+    await promoteDuplicateIfNeeded(this.catalog, asset);
     return { status: 200, body: { asset: this.toView(asset) } };
   }
 
@@ -257,12 +276,42 @@ export class VaultApp {
     return { status: 200, body: { asset: this.toView(asset) } };
   }
 
+  private async setFavorite(id: string, body: unknown): Promise<HttpResponse> {
+    const favorite = Boolean((body as { favorite?: boolean })?.favorite);
+    const asset = await this.catalog.setFavorite(id, favorite);
+    if (!asset) return { status: 404, body: { error: "not found" } };
+    return { status: 200, body: { asset: await this.toSignedView(asset) } };
+  }
+
+  private async setFolder(id: string, body: unknown): Promise<HttpResponse> {
+    const folderId = String((body as { folderId?: string })?.folderId ?? "").trim();
+    if (!folderId) return { status: 400, body: { error: "folderId required" } };
+    const folder = await this.catalog.getFolder(folderId);
+    if (!folder) return { status: 404, body: { error: "folder not found" } };
+    const asset = await this.catalog.setFolder(id, folderId);
+    if (!asset) return { status: 404, body: { error: "not found" } };
+    return { status: 200, body: { asset: await this.toSignedView(asset) } };
+  }
+
+  private async listFolders(): Promise<HttpResponse> {
+    const folders = await this.catalog.listFolders();
+    return { status: 200, body: { folders } };
+  }
+
+  private async createFolder(body: unknown): Promise<HttpResponse> {
+    const name = String((body as { name?: string })?.name ?? "").trim();
+    if (!name) return { status: 400, body: { error: "name required" } };
+    const folder = { id: randomUUID(), name };
+    await this.catalog.putFolder(folder);
+    return { status: 200, body: { folder } };
+  }
+
   private async listTrash(query: Record<string, string | undefined>): Promise<HttpResponse> {
     const result = await this.catalog.listTrash(decodeCursor(query.cursor), PAGE_SIZE);
     return {
       status: 200,
       body: {
-        items: result.items.map((asset) => this.toView(asset)),
+        items: await Promise.all(result.items.map((asset) => this.toSignedView(asset))),
         cursor: encodeCursor(result.lastKey),
       },
     };
@@ -303,5 +352,20 @@ export class VaultApp {
       proxyUrl: ready && asset.type === "video" ? `${base}/${keys.proxy}` : null,
       posterUrl: ready && asset.type === "video" ? `${base}/${keys.poster}` : null,
     };
+  }
+
+  async toSignedView(asset: Asset): Promise<AssetView> {
+    const view = this.toView(asset);
+    if (asset.status !== "ready") {
+      return { ...view, signedThumbUrl: null, signedPreviewUrl: null, signedProxyUrl: null, signedPosterUrl: null };
+    }
+    const keys = derivedKeys(asset.id);
+    const [signedThumbUrl, signedPreviewUrl, signedProxyUrl, signedPosterUrl] = await Promise.all([
+      this.store.presignDerivedGet(keys.thumb, 300),
+      asset.type === "photo" ? this.store.presignDerivedGet(keys.preview, 300) : Promise.resolve(null),
+      asset.type === "video" ? this.store.presignDerivedGet(keys.proxy, 300) : Promise.resolve(null),
+      asset.type === "video" ? this.store.presignDerivedGet(keys.poster, 300) : Promise.resolve(null),
+    ]);
+    return { ...view, signedThumbUrl, signedPreviewUrl, signedProxyUrl, signedPosterUrl };
   }
 }

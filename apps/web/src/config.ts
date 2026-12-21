@@ -4,4 +4,5 @@ export const config = {
   region: import.meta.env.VITE_COGNITO_REGION ?? "us-east-1",
   userPoolId: import.meta.env.VITE_COGNITO_USER_POOL_ID ?? "",
   clientId: import.meta.env.VITE_COGNITO_CLIENT_ID ?? "",
+  googlePhotosClientId: import.meta.env.VITE_GOOGLE_PHOTOS_CLIENT_ID ?? "",
 };

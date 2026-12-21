@@ -5,14 +5,38 @@ export const PART_SIZE_BYTES = 8 * 1024 * 1024;
 export type AssetType = "photo" | "video";
 export type AssetStatus = "processing" | "ready" | "needs_attention";
 export type BackupStatus = "pending" | "replicated" | "unavailable";
-export type EnrichStatus = "disabled";
+export type EnrichStatus = "disabled" | "pending" | "ready" | "failed" | "skipped";
+export type ScanSource = "rekognition" | "local-dev";
 export type TimelineSort = "captured" | "uploaded";
 export type SortOrder = "asc" | "desc";
 export type ListingScope = "LIVE" | "TRASH";
+export type CapturedAtSource = "metadata" | "upload";
 
 export interface Gps {
   lat: number;
   lon: number;
+}
+
+export interface ScanLabel {
+  name: string;
+  confidence: number;
+  parents?: string[];
+}
+
+export interface ScanText {
+  text: string;
+  confidence: number;
+}
+
+export interface ScanResult {
+  status: EnrichStatus;
+  source?: ScanSource;
+  scannedAt?: string;
+  labels: ScanLabel[];
+  objects: ScanLabel[];
+  text: ScanText[];
+  error?: string;
+  note?: string;
 }
 
 export interface Asset {
@@ -22,6 +46,7 @@ export interface Asset {
   sha256: string;
   capturedAt: string;
   uploadedAt: string;
+  capturedAtSource: CapturedAtSource;
   width: number | null;
   height: number | null;
   durationSec: number | null;
@@ -35,6 +60,20 @@ export interface Asset {
   ext: string;
   backupStatus: BackupStatus;
   enrichStatus: EnrichStatus;
+  favorite: boolean;
+  scan: ScanResult | null;
+  searchText: string;
+  perceptualHash: string | null;
+  canonicalId: string;
+  duplicateOf: string | null;
+  hasDuplicates: boolean;
+  duplicateCount: number;
+  hiddenFromLibrary: boolean;
+}
+
+export interface Folder {
+  id: string;
+  name: string;
 }
 
 export interface AssetView extends Asset {
@@ -43,6 +82,10 @@ export interface AssetView extends Asset {
   proxyUrl: string | null;
   posterUrl: string | null;
   originalUrl?: string;
+  signedThumbUrl?: string | null;
+  signedPreviewUrl?: string | null;
+  signedProxyUrl?: string | null;
+  signedPosterUrl?: string | null;
 }
 
 export interface TimelinePage {
@@ -113,6 +156,24 @@ export function encodeCursor(key: Record<string, unknown> | undefined): string |
 export function decodeCursor(cursor: string | undefined | null): Record<string, unknown> | undefined {
   if (!cursor) return undefined;
   return JSON.parse(fromBase64Url(cursor)) as Record<string, unknown>;
+}
+
+export function emptyScan(status: EnrichStatus = "pending"): ScanResult {
+  return { status, labels: [], objects: [], text: [] };
+}
+
+export function scanSearchText(scan: ScanResult | null | undefined, fileName = ""): string {
+  const parts = [fileName];
+  if (scan) {
+    for (const label of scan.labels) parts.push(label.name);
+    for (const object of scan.objects) parts.push(object.name);
+    for (const line of scan.text) parts.push(line.text);
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+export function isHiddenDuplicate(asset: Pick<Asset, "duplicateOf" | "hiddenFromLibrary" | "deletedAt">): boolean {
+  return Boolean(asset.hiddenFromLibrary || asset.duplicateOf) && !asset.deletedAt;
 }
 
 export function mediaTypeFromContent(contentType: string, fileName: string): AssetType {

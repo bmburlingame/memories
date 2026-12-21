@@ -31,8 +31,10 @@ export function TrashPage() {
   }
 
   return (
-    <div>
-      <h1>Trash</h1>
+    <div className="home-page">
+      <div className="page-header">
+        <h1>Trash</h1>
+      </div>
       <div className="banner">
         Nothing here is gone for good. Originals stay in storage and in your backup, and you can restore them any time.
       </div>
@@ -43,7 +45,16 @@ export function TrashPage() {
       <div className="grid">
         {items.map((item) => (
           <button key={item.id} className="tile" onClick={() => toggle(item.id)}>
-            {item.thumbUrl ? <img src={item.thumbUrl} alt="" /> : null}
+            {item.thumbUrl || item.signedThumbUrl || item.posterUrl || item.signedPosterUrl ? (
+              <img
+                src={item.thumbUrl ?? item.signedThumbUrl ?? item.posterUrl ?? item.signedPosterUrl ?? ""}
+                alt=""
+                onError={(event) => {
+                  const poster = item.posterUrl ?? item.signedPosterUrl;
+                  if (poster && event.currentTarget.src !== poster) event.currentTarget.src = poster;
+                }}
+              />
+            ) : null}
             <span className={`select-dot ${selected.has(item.id) ? "on" : ""}`} />
           </button>
         ))}

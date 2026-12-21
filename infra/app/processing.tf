@@ -20,6 +20,7 @@ resource "aws_lambda_function" "processing" {
       BACKUP_REGION     = var.backup_region
       MEDIACONVERT_ROLE = aws_iam_role.mediaconvert.arn
       ENABLE_ENRICH     = var.enable_enrich ? "true" : "false"
+      SCAN_MODE         = "aws"
     }
   }
 
@@ -30,7 +31,7 @@ resource "aws_sfn_state_machine" "processing" {
   name     = "${var.project_name}-processing"
   role_arn = aws_iam_role.sfn.arn
   definition = jsonencode({
-    Comment = "Idempotent Photo Vault processing. Enrich stays disabled in Phase 1."
+    Comment = "Idempotent Photo Vault processing. Enrich scans labels, objects, and text."
     StartAt = "MarkProcessing"
     States = {
       MarkProcessing = {
@@ -91,6 +92,7 @@ resource "aws_sfn_state_machine" "processing" {
           "assetId.$" = "$.assetId"
         }
         Next = "MarkReady"
+        ResultPath = "$.processed"
         Retry = [{
           ErrorEquals     = ["States.ALL"]
           IntervalSeconds = 4
@@ -177,16 +179,27 @@ resource "aws_sfn_state_machine" "processing" {
           "step"      = "mark_ready"
           "assetId.$" = "$.assetId"
         }
-        Next = "EnrichDisabled"
+        Next = "Enrich"
       }
-      EnrichDisabled = {
-        Type    = "Pass"
-        Comment = "DISABLED Enrich pass. Later phases add AI embeddings and captions here."
-        Result = {
-          enrichStatus = "disabled"
+      Enrich = {
+        Type     = "Task"
+        Resource = aws_lambda_function.processing.arn
+        Parameters = {
+          "step"      = "enrich"
+          "assetId.$" = "$.assetId"
         }
-        ResultPath = "$.enrich"
-        Next       = "Done"
+        Next = "Done"
+        Retry = [{
+          ErrorEquals     = ["States.ALL"]
+          IntervalSeconds = 4
+          MaxAttempts     = 3
+          BackoffRate     = 2
+        }]
+        Catch = [{
+          ErrorEquals = ["States.ALL"]
+          Next        = "Done"
+          ResultPath  = "$.enrichError"
+        }]
       }
       MarkNeedsAttention = {
         Type     = "Task"

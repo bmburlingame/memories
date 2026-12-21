@@ -7,11 +7,15 @@ import {
   QueryCommand,
   TransactWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
-import { PAGE_SIZE, type Asset } from "@photovault/shared";
+import { PAGE_SIZE, UNFILED_FOLDER_ID, type Asset } from "@photovault/shared";
 import {
+  assetMatchesList,
   assetMetaItem,
+  duplicateMemberItem,
   listingRows,
+  normalizeAsset,
   type Catalog,
+  type Folder,
   type HashRecord,
   type ListQuery,
   type ListResult,
@@ -34,12 +38,19 @@ export class DynamoCatalog implements Catalog {
   }
 
   async putAsset(asset: Asset): Promise<void> {
+    const previous = await this.getAsset(asset.id);
+    if (previous) {
+      await this.rewriteListings(previous, asset);
+      return;
+    }
     const rows = listingRows(asset);
+    const member = duplicateMemberItem(asset);
     await this.doc.send(
       new TransactWriteCommand({
         TransactItems: [
           { Put: { TableName: this.tableName, Item: assetMetaItem(asset) } },
           ...rows.map((Item) => ({ Put: { TableName: this.tableName, Item } })),
+          ...(member ? [{ Put: { TableName: this.tableName, Item: member } }] : []),
         ],
       }),
     );
@@ -76,12 +87,108 @@ export class DynamoCatalog implements Catalog {
     }
   }
 
+  async setHash(sha256: string, assetId: string): Promise<void> {
+    await this.doc.send(
+      new PutCommand({
+        TableName: this.tableName,
+        Item: {
+          pk: `HASH#${sha256}`,
+          sk: "ASSET",
+          sha256,
+          assetId,
+          gsi3pk: `HASH#${sha256}`,
+          gsi3sk: `ASSET#${assetId}`,
+        },
+      }),
+    );
+  }
+
+  async getPerceptualHash(perceptualHash: string): Promise<HashRecord | null> {
+    const result = await this.doc.send(
+      new GetCommand({ TableName: this.tableName, Key: { pk: `PHASH#${perceptualHash}`, sk: "ASSET" } }),
+    );
+    if (!result.Item) return null;
+    return { sha256: perceptualHash, assetId: String(result.Item.assetId) };
+  }
+
+  async putPerceptualHashLock(perceptualHash: string, assetId: string): Promise<"created" | "exists"> {
+    try {
+      await this.doc.send(
+        new PutCommand({
+          TableName: this.tableName,
+          Item: {
+            pk: `PHASH#${perceptualHash}`,
+            sk: "ASSET",
+            perceptualHash,
+            assetId,
+          },
+          ConditionExpression: "attribute_not_exists(pk)",
+        }),
+      );
+      return "created";
+    } catch (error) {
+      if ((error as { name?: string }).name === "ConditionalCheckFailedException") return "exists";
+      throw error;
+    }
+  }
+
+  async setPerceptualHash(perceptualHash: string, assetId: string): Promise<void> {
+    await this.doc.send(
+      new PutCommand({
+        TableName: this.tableName,
+        Item: {
+          pk: `PHASH#${perceptualHash}`,
+          sk: "ASSET",
+          perceptualHash,
+          assetId,
+        },
+      }),
+    );
+  }
+
+  async listDuplicates(canonicalId: string): Promise<Asset[]> {
+    const result = await this.doc.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        KeyConditionExpression: "pk = :pk",
+        ExpressionAttributeValues: { ":pk": `DUP#${canonicalId}` },
+      }),
+    );
+    const items: Asset[] = [];
+    for (const row of result.Items ?? []) {
+      const asset = await this.getAsset(String(row.assetId ?? row.id));
+      if (asset) items.push(asset);
+    }
+    if (items.length) return items.sort((a, b) => a.uploadedAt.localeCompare(b.uploadedAt) || a.id.localeCompare(b.id));
+    const fallback: Asset[] = [];
+    const listed = await this.list({ sort: "uploaded", order: "asc", scope: "LIVE", includeDuplicates: true, limit: 500 });
+    for (const asset of listed.items) {
+      if (asset.duplicateOf === canonicalId) fallback.push(asset);
+    }
+    return fallback;
+  }
+
   async list(query: ListQuery): Promise<ListResult> {
-    const index = query.sort === "uploaded" ? "gsi2" : "gsi1";
-    const pkName = query.sort === "uploaded" ? "gsi2pk" : "gsi1pk";
-    const partition = query.type
-      ? `${query.scope}#${query.type}`
-      : `${query.scope}#ALL`;
+    const page = await this.queryAssets(query, query.cursor, query.limit ?? PAGE_SIZE);
+    return {
+      items: page.items.filter((asset) => assetMatchesList(asset, query)),
+      lastKey: page.lastKey,
+    };
+  }
+
+  private async queryAssets(
+    query: ListQuery,
+    cursor: Record<string, unknown> | undefined,
+    limit: number,
+  ): Promise<ListResult> {
+    const useFolder = Boolean(query.folderId);
+    const index = useFolder ? "gsi4" : query.sort === "uploaded" ? "gsi2" : "gsi1";
+    const pkName = useFolder ? "gsi4pk" : query.sort === "uploaded" ? "gsi2pk" : "gsi1pk";
+    const partition = useFolder
+      ? `FOLDER#${query.folderId}#${query.scope}`
+      : query.type
+        ? `${query.scope}#${query.type}`
+        : `${query.scope}#ALL`;
     const result = await this.doc.send(
       new QueryCommand({
         TableName: this.tableName,
@@ -89,8 +196,8 @@ export class DynamoCatalog implements Catalog {
         KeyConditionExpression: `${pkName} = :pk`,
         ExpressionAttributeValues: { ":pk": partition },
         ScanIndexForward: query.order === "asc",
-        Limit: query.limit ?? PAGE_SIZE,
-        ExclusiveStartKey: query.cursor,
+        Limit: limit,
+        ExclusiveStartKey: cursor,
       }),
     );
     const items: Asset[] = [];
@@ -142,9 +249,69 @@ export class DynamoCatalog implements Catalog {
     return updated;
   }
 
+  async setFavorite(id: string, favorite: boolean): Promise<Asset | null> {
+    const asset = await this.getAsset(id);
+    if (!asset) return null;
+    const updated = { ...asset, favorite };
+    await this.putAsset(updated);
+    return updated;
+  }
+
+  async setFolder(id: string, folderId: string): Promise<Asset | null> {
+    const asset = await this.getAsset(id);
+    if (!asset) return null;
+    const updated = { ...asset, folderId };
+    await this.rewriteListings(asset, updated);
+    return updated;
+  }
+
+  async listFolders(): Promise<Folder[]> {
+    const result = await this.doc.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        KeyConditionExpression: "pk = :pk",
+        ExpressionAttributeValues: { ":pk": "FOLDERS" },
+      }),
+    );
+    return (result.Items ?? [])
+      .map((item) => ({ id: String(item.folderId), name: String(item.name ?? item.folderId) }))
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  }
+
+  async putFolder(folder: Folder): Promise<void> {
+    await this.doc.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            Put: {
+              TableName: this.tableName,
+              Item: { pk: `FOLDER#${folder.id}`, sk: "META", folderId: folder.id, name: folder.name },
+            },
+          },
+          {
+            Put: {
+              TableName: this.tableName,
+              Item: { pk: "FOLDERS", sk: `FOLDER#${folder.id}`, folderId: folder.id, name: folder.name },
+            },
+          },
+        ],
+      }),
+    );
+  }
+
+  async getFolder(id: string): Promise<Folder | null> {
+    const result = await this.doc.send(
+      new GetCommand({ TableName: this.tableName, Key: { pk: `FOLDER#${id}`, sk: "META" } }),
+    );
+    if (!result.Item) return null;
+    return { id: String(result.Item.folderId ?? id), name: String(result.Item.name ?? id) };
+  }
+
   private async rewriteListings(previous: Asset, next: Asset): Promise<void> {
     const oldRows = listingRows(previous);
     const newRows = listingRows(next);
+    const oldMember = duplicateMemberItem(previous);
+    const newMember = duplicateMemberItem(next);
     await this.doc.send(
       new TransactWriteCommand({
         TransactItems: [
@@ -153,6 +320,10 @@ export class DynamoCatalog implements Catalog {
             Delete: { TableName: this.tableName, Key: { pk: row.pk, sk: row.sk } },
           })),
           ...newRows.map((Item) => ({ Put: { TableName: this.tableName, Item } })),
+          ...(oldMember && (!newMember || oldMember.pk !== newMember.pk)
+            ? [{ Delete: { TableName: this.tableName, Key: { pk: oldMember.pk, sk: oldMember.sk } } }]
+            : []),
+          ...(newMember ? [{ Put: { TableName: this.tableName, Item: newMember } }] : []),
         ],
       }),
     );
@@ -181,28 +352,24 @@ export class DynamoCatalog implements Catalog {
   }
 
   async ensureUnfiledFolder(): Promise<void> {
-    await this.doc.send(
-      new PutCommand({
-        TableName: this.tableName,
-        Item: {
-          pk: "FOLDER#UNFILED",
-          sk: "META",
-          folderId: "UNFILED",
-          name: "Unfiled",
-        },
-      }),
-    );
+    const existing = await this.getFolder(UNFILED_FOLDER_ID);
+    if (existing) {
+      const listed = await this.listFolders();
+      if (listed.some((folder) => folder.id === UNFILED_FOLDER_ID)) return;
+    }
+    await this.putFolder({ id: UNFILED_FOLDER_ID, name: "Unfiled" });
   }
 }
 
 function itemToAsset(item: Record<string, unknown>): Asset {
-  return {
+  return normalizeAsset({
     id: String(item.id),
     type: item.type as Asset["type"],
     originalKey: String(item.originalKey),
     sha256: String(item.sha256),
     capturedAt: String(item.capturedAt),
     uploadedAt: String(item.uploadedAt),
+    capturedAtSource: capturedAtSourceOf(item),
     width: (item.width as number | null) ?? null,
     height: (item.height as number | null) ?? null,
     durationSec: (item.durationSec as number | null) ?? null,
@@ -215,6 +382,20 @@ function itemToAsset(item: Record<string, unknown>): Asset {
     contentType: String(item.contentType),
     ext: String(item.ext),
     backupStatus: item.backupStatus as Asset["backupStatus"],
-    enrichStatus: "disabled",
-  };
+    enrichStatus: (item.enrichStatus as Asset["enrichStatus"]) ?? "disabled",
+    favorite: Boolean(item.favorite),
+    scan: (item.scan as Asset["scan"]) ?? null,
+    searchText: String(item.searchText ?? item.fileName ?? ""),
+    perceptualHash: (item.perceptualHash as string | null) ?? null,
+    canonicalId: String(item.canonicalId ?? item.id),
+    duplicateOf: (item.duplicateOf as string | null) ?? null,
+    hasDuplicates: Boolean(item.hasDuplicates),
+    duplicateCount: Number(item.duplicateCount ?? 0),
+    hiddenFromLibrary: Boolean(item.hiddenFromLibrary),
+  });
+}
+
+function capturedAtSourceOf(item: Record<string, unknown>): Asset["capturedAtSource"] {
+  if (item.capturedAtSource === "metadata" || item.capturedAtSource === "upload") return item.capturedAtSource;
+  return String(item.capturedAt) !== String(item.uploadedAt) ? "metadata" : "upload";
 }

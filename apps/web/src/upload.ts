@@ -22,15 +22,6 @@ export async function processQueueItem(item: QueueItem, onChange: (item: QueueIt
 
     const sha256 = item.sha256 ?? (await sha256File(file));
     item.sha256 = sha256;
-    const hash = await api.checkHash(sha256);
-    if (hash.exists) {
-      item.state = "duplicate";
-      item.percent = 100;
-      onChange({ ...item });
-      await saveQueueItem(item);
-      return item;
-    }
-
     let uploadId = item.uploadId;
     let parts: { partNumber: number; url: string }[] = [];
     const partSize = PART_SIZE_BYTES;
@@ -69,8 +60,8 @@ export async function processQueueItem(item: QueueItem, onChange: (item: QueueIt
     };
     await Promise.all(Array.from({ length: Math.min(workers, Math.max(parts.length, 1)) }, run));
 
-    await api.completeUpload(uploadId, item.completedParts);
-    item.state = "saved";
+    const completed = await api.completeUpload(uploadId, item.completedParts);
+    item.state = completed.duplicate ? "duplicate" : "saved";
     item.percent = 100;
     onChange({ ...item });
     await saveQueueItem(item);

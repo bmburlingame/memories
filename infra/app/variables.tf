@@ -56,9 +56,9 @@ variable "break_glass_role_name" {
 }
 
 variable "enable_enrich" {
-  description = "Phase 1 keeps AI enrich disabled."
+  description = "Scan uploaded photos and videos and store labels, objects, and text."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "cors_origins" {

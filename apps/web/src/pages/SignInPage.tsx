@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { signIn } from "../auth";
 import { api } from "../api";
 import { config } from "../config";
+import { shareInboxCount } from "../queue";
 
 export function SignInPage() {
   const navigate = useNavigate();
@@ -18,7 +19,8 @@ export function SignInPage() {
     try {
       await signIn(email, password);
       await api.mediaCookies().catch(() => undefined);
-      navigate("/", { replace: true });
+      const pendingShare = await shareInboxCount().catch(() => 0);
+      navigate(pendingShare > 0 ? "/upload?from=share" : "/", { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sign-in failed");
     } finally {

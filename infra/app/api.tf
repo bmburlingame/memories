@@ -35,7 +35,7 @@ resource "aws_apigatewayv2_api" "http" {
 
   cors_configuration {
     allow_credentials = true
-    allow_headers     = ["authorization", "content-type"]
+    allow_headers     = ["authorization", "content-type", "x-google-access-token"]
     allow_methods     = ["GET", "POST", "OPTIONS"]
     allow_origins     = var.cors_origins
     expose_headers    = ["set-cookie"]
@@ -77,11 +77,17 @@ resource "aws_apigatewayv2_route" "authed" {
     "POST /api/uploads/{id}/abort",
     "GET /api/assets",
     "GET /api/assets/{id}",
+    "GET /api/assets/{id}/duplicates",
     "POST /api/assets/{id}/delete",
     "POST /api/assets/{id}/restore",
+    "POST /api/assets/{id}/favorite",
+    "POST /api/assets/{id}/folder",
+    "GET /api/folders",
+    "POST /api/folders",
     "GET /api/trash",
     "POST /api/session/media-cookies",
     "POST /api/session/logout",
+    "POST /api/google-photos/media",
   ])
 
   api_id             = aws_apigatewayv2_api.http.id

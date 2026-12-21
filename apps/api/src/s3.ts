@@ -23,13 +23,18 @@ export interface ObjectStore {
   completeMultipart(key: string, uploadId: string, parts: CompletedPart[]): Promise<void>;
   abortMultipart(key: string, uploadId: string): Promise<void>;
   presignGet(key: string, expiresSeconds?: number): Promise<string>;
+  presignDerivedGet(key: string, expiresSeconds?: number): Promise<string>;
   exists(key: string): Promise<boolean>;
+  getBytes?(key: string): Promise<Buffer | null>;
+  putBytes?(key: string, body: Buffer, contentType: string): Promise<void>;
+  putPartBytes?(uploadId: string, partNumber: number, body: Buffer): Promise<string>;
 }
 
 export class AwsObjectStore implements ObjectStore {
   constructor(
     private readonly bucket: string,
     private readonly client = new S3Client({}),
+    private readonly derivedBucket = "",
   ) {}
 
   async createMultipart(key: string, contentType: string): Promise<{ uploadId: string }> {
@@ -98,6 +103,15 @@ export class AwsObjectStore implements ObjectStore {
     );
   }
 
+  async presignDerivedGet(key: string, expiresSeconds = 300): Promise<string> {
+    if (!this.derivedBucket) throw new Error("Derived bucket is not configured");
+    return getSignedUrl(
+      this.client,
+      new GetObjectCommand({ Bucket: this.derivedBucket, Key: key }),
+      { expiresIn: expiresSeconds },
+    );
+  }
+
   async exists(key: string): Promise<boolean> {
     try {
       await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
@@ -109,8 +123,10 @@ export class AwsObjectStore implements ObjectStore {
 }
 
 export class MemoryObjectStore implements ObjectStore {
-  objects = new Map<string, { contentType: string; parts: Map<number, string> }>();
+  objects = new Map<string, { contentType: string; parts: Map<number, string>; bodies: Map<number, Buffer> }>();
   completed = new Set<string>();
+  files = new Map<string, { body: Buffer; contentType: string }>();
+  publicBase = "";
 
   async createMultipart(key: string, contentType: string): Promise<{ uploadId: string }> {
     if (this.completed.has(key)) {
@@ -119,12 +135,24 @@ export class MemoryObjectStore implements ObjectStore {
       throw error;
     }
     const uploadId = `mem-${key}`;
-    this.objects.set(uploadId, { contentType, parts: new Map() });
+    this.objects.set(uploadId, { contentType, parts: new Map(), bodies: new Map() });
     return { uploadId };
   }
 
   async signPart(key: string, uploadId: string, partNumber: number): Promise<string> {
+    if (this.publicBase) {
+      return `${this.publicBase.replace(/\/+$/, "")}/local-upload/${encodeURIComponent(uploadId)}/${partNumber}`;
+    }
     return `memory://upload/${encodeURIComponent(key)}/${uploadId}/${partNumber}`;
+  }
+
+  async putPartBytes(uploadId: string, partNumber: number, body: Buffer): Promise<string> {
+    const upload = this.objects.get(uploadId);
+    if (!upload) throw new Error("Unknown upload");
+    const etag = `"local-${body.length}-${partNumber}"`;
+    upload.parts.set(partNumber, etag);
+    upload.bodies.set(partNumber, body);
+    return etag;
   }
 
   async listParts(_key: string, uploadId: string): Promise<CompletedPart[]> {
@@ -142,6 +170,8 @@ export class MemoryObjectStore implements ObjectStore {
     const upload = this.objects.get(uploadId);
     if (!upload) throw new Error("Unknown upload");
     for (const part of parts) upload.parts.set(part.partNumber, part.etag);
+    const ordered = [...upload.bodies.entries()].sort((a, b) => a[0] - b[0]).map(([, body]) => body);
+    this.files.set(key, { body: Buffer.concat(ordered), contentType: upload.contentType });
     this.completed.add(key);
   }
 
@@ -150,11 +180,30 @@ export class MemoryObjectStore implements ObjectStore {
   }
 
   async presignGet(key: string): Promise<string> {
+    if (this.publicBase) return `${this.publicBase.replace(/\/+$/, "")}/local-media/original/${encodeURIComponent(key)}`;
     return `memory://original/${encodeURIComponent(key)}`;
   }
 
+  async presignDerivedGet(key: string): Promise<string> {
+    if (this.publicBase) return `${this.publicBase.replace(/\/+$/, "")}/local-media/derived/${encodeURIComponent(key)}`;
+    return `memory://derived/${encodeURIComponent(key)}`;
+  }
+
   async exists(key: string): Promise<boolean> {
-    return this.completed.has(key);
+    return this.completed.has(key) || this.files.has(key);
+  }
+
+  async getBytes(key: string): Promise<Buffer | null> {
+    return this.files.get(key)?.body ?? null;
+  }
+
+  async putBytes(key: string, body: Buffer, contentType: string): Promise<void> {
+    this.files.set(key, { body, contentType });
+    this.completed.add(key);
+  }
+
+  getFile(key: string): { body: Buffer; contentType: string } | null {
+    return this.files.get(key) ?? null;
   }
 }
 
