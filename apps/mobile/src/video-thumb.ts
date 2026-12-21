@@ -58,23 +58,24 @@ async function captureVideoThumbnail(uri: string): Promise<VideoThumbnail | unde
   }
 }
 
-export function peekVideoThumbnail(uri: string): VideoThumbnail | undefined {
-  return thumbCache.get(uri);
+// Keyed by asset rather than URL, because signed URLs change on every request.
+export function peekVideoThumbnail(key: string): VideoThumbnail | undefined {
+  return thumbCache.get(key);
 }
 
-export function hasResolvedVideoThumbnail(uri: string): boolean {
-  return thumbCache.has(uri);
+export function hasResolvedVideoThumbnail(key: string): boolean {
+  return thumbCache.has(key);
 }
 
-export async function resolveVideoThumbnail(uri: string): Promise<VideoThumbnail | undefined> {
-  if (thumbCache.has(uri)) return thumbCache.get(uri);
-  const pending = thumbInflight.get(uri);
+export async function resolveVideoThumbnail(key: string, uri: string): Promise<VideoThumbnail | undefined> {
+  if (thumbCache.has(key)) return thumbCache.get(key);
+  const pending = thumbInflight.get(key);
   if (pending) return pending;
   const request = withThumbSlot(() => captureVideoThumbnail(uri)).then((thumbnail) => {
-    thumbCache.set(uri, thumbnail);
-    thumbInflight.delete(uri);
+    thumbCache.set(key, thumbnail);
+    thumbInflight.delete(key);
     return thumbnail;
   });
-  thumbInflight.set(uri, request);
+  thumbInflight.set(key, request);
   return request;
 }

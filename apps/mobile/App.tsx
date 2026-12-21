@@ -7,7 +7,6 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
-  Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -26,18 +25,13 @@ import { getToken, signIn, signOut } from "./src/auth";
 import { saveAssetToDevice, shareAsset } from "./src/device-files";
 import { hapticDelete, hapticSelect } from "./src/haptics";
 import {
-  hasResolvedDisplayUri,
-  isDisplayableUri,
   loadDeviceLibrary,
-  peekDisplayUri,
   requestLibraryAccess,
-  resolveDisplayUri,
   resolveLocalFile,
-  setDisplayUriWorkPaused,
   type DeviceAsset,
 } from "./src/library";
 import { colors } from "./src/theme";
-import { mediaUrl, tilePlaceholderLabel, tileStillUrl, type AssetView, type Folder } from "./src/types";
+import { mediaUrl, tilePlaceholderLabel, type AssetView, type Folder } from "./src/types";
 import { uploadLocalFile, type UploadItem, type UploadState } from "./src/upload";
 import { hasResolvedVideoThumbnail, peekVideoThumbnail, resolveVideoThumbnail } from "./src/video-thumb";
 
@@ -222,20 +216,20 @@ function VideoStage({ uri }: { uri: string }) {
   return <VideoView player={player} style={styles.stageMedia} nativeControls />;
 }
 
-function VideoFrameThumb({ uri }: { uri: string }) {
-  const [thumb, setThumb] = useState(() => peekVideoThumbnail(uri));
-  const [resolving, setResolving] = useState(() => !hasResolvedVideoThumbnail(uri));
+function VideoFrameThumb({ cacheKey, uri }: { cacheKey: string; uri: string }) {
+  const [thumb, setThumb] = useState(() => peekVideoThumbnail(cacheKey));
+  const [resolving, setResolving] = useState(() => !hasResolvedVideoThumbnail(cacheKey));
 
   useEffect(() => {
-    const cached = peekVideoThumbnail(uri);
-    if (cached || hasResolvedVideoThumbnail(uri)) {
+    const cached = peekVideoThumbnail(cacheKey);
+    if (cached || hasResolvedVideoThumbnail(cacheKey)) {
       setThumb(cached);
       setResolving(false);
       return;
     }
     let cancelled = false;
     setResolving(true);
-    resolveVideoThumbnail(uri)
+    resolveVideoThumbnail(cacheKey, uri)
       .then((next) => {
         if (cancelled) return;
         setThumb(next);
@@ -249,7 +243,7 @@ function VideoFrameThumb({ uri }: { uri: string }) {
     return () => {
       cancelled = true;
     };
-  }, [uri]);
+  }, [cacheKey]);
 
   if (thumb) return <ExpoImage source={thumb} style={styles.tileImage} contentFit="cover" />;
   if (resolving) {
@@ -260,6 +254,38 @@ function VideoFrameThumb({ uri }: { uri: string }) {
     );
   }
   return null;
+}
+
+// Draws a vault item's thumbnail, falling back to a frame from the video itself.
+function VaultThumb({ asset, onFailedChange }: { asset: AssetView; onFailedChange?: (failed: boolean) => void }) {
+  const latest = stillSource(asset, "thumb") ?? (asset.type === "video" ? stillSource(asset, "poster") : null);
+  const [source, setSource] = useState(latest);
+  const [failed, setFailed] = useState(false);
+  const proxy = asset.type === "video" ? mediaUrl(asset, "proxy") : null;
+
+  // Keep the first URL that works. Only a new image, or a retry after a failure, needs a fresh one.
+  useEffect(() => {
+    if (!latest || (latest.cacheKey === source?.cacheKey && !failed)) return;
+    if (failed && asset.type === "video" && latest.cacheKey === source?.cacheKey) return;
+    setSource(latest);
+    setFailed(false);
+    onFailedChange?.(false);
+  }, [latest?.uri]);
+
+  if (source && !failed) {
+    return (
+      <ExpoImage
+        source={source}
+        style={styles.tileImage}
+        contentFit="cover"
+        onError={() => {
+          setFailed(true);
+          onFailedChange?.(true);
+        }}
+      />
+    );
+  }
+  return proxy ? <VideoFrameThumb cacheKey={asset.id} uri={proxy} /> : null;
 }
 
 function TimelineTile({
@@ -281,16 +307,8 @@ function TimelineTile({
   overflow?: number;
   children?: ReactNode;
 }) {
-  const thumb = tileStillUrl(item);
-  const proxy = item.type === "video" ? mediaUrl(item, "proxy") : null;
   const [failed, setFailed] = useState(false);
-  const showImage = Boolean(thumb) && item.status === "ready" && !failed;
-  const showVideoFrame = item.type === "video" && item.status === "ready" && Boolean(proxy) && !showImage;
-  const label = tilePlaceholderLabel(item, failed || !thumb);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [thumb, item.status]);
+  const label = tilePlaceholderLabel(item, failed);
 
   return (
     <Pressable
@@ -301,8 +319,7 @@ function TimelineTile({
       accessibilityRole="button"
       accessibilityLabel={item.fileName}
     >
-      {showImage ? <Image source={{ uri: thumb! }} style={styles.tileImage} resizeMode="cover" onError={() => setFailed(true)} /> : null}
-      {showVideoFrame && proxy ? <VideoFrameThumb uri={proxy} /> : null}
+      {item.status === "ready" ? <VaultThumb asset={item} onFailedChange={setFailed} /> : null}
       {label ? (
         <View style={styles.tilePlaceholder}>
           <Text style={styles.tileNote}>{label}</Text>
@@ -597,11 +614,26 @@ export default function App() {
   );
 }
 
+// Keeps a tab laid out while hidden, so its photos and scroll position are still there on return.
+function KeptScreen({ active, children }: { active: boolean; children: ReactNode }) {
+  return (
+    <View
+      style={[StyleSheet.absoluteFill, !active && styles.keptHidden]}
+      pointerEvents={active ? "auto" : "none"}
+      accessibilityElementsHidden={!active}
+      importantForAccessibility={active ? "auto" : "no-hide-descendants"}
+    >
+      {children}
+    </View>
+  );
+}
+
 function RootApp() {
   const insets = useSafeAreaInsets();
   const [ready, setReady] = useState(false);
   const [signedIn, setSignedIn] = useState(false);
   const [tab, setTab] = useState<Tab>("timeline");
+  const [uploadVisited, setUploadVisited] = useState(false);
   const [viewerId, setViewerId] = useState<string | null>(null);
   // Outlives viewerId so the sheet keeps its content while it slides away.
   const [viewerContentId, setViewerContentId] = useState<string | null>(null);
@@ -709,8 +741,9 @@ function RootApp() {
     <SafeAreaView style={styles.shell} edges={["top", "left", "right"]}>
       <StatusBar style="dark" />
       <View style={styles.body}>
-        {tab === "timeline" && (
+        <KeptScreen active={tab === "timeline"}>
           <TimelineScreen
+            active={tab === "timeline"}
             selecting={selecting}
             selected={selected}
             libraryTick={libraryTick}
@@ -724,9 +757,13 @@ function RootApp() {
             onToggle={toggleSelected}
             onOpenSearch={() => { cancelSelect(); setTab("search"); }}
           />
-        )}
+        </KeptScreen>
         {tab === "albums" && <AlbumsScreen libraryTick={libraryTick} onOpen={openViewer} />}
-        {tab === "upload" && <UploadScreen queue={queue} setQueue={setQueue} />}
+        {uploadVisited ? (
+          <KeptScreen active={tab === "upload"}>
+            <UploadScreen active={tab === "upload"} queue={queue} setQueue={setQueue} />
+          </KeptScreen>
+        ) : null}
         {tab === "search" && <SearchScreen libraryTick={libraryTick} onOpen={openViewer} />}
         {tab === "favorites" && (
           <FavoritesScreen
@@ -763,7 +800,7 @@ function RootApp() {
           <View style={styles.tabCenter}>
             <Pressable
               style={[styles.uploadFab, tab === "upload" && styles.uploadFabActive]}
-              onPress={() => { cancelSelect(); setTab("upload"); }}
+              onPress={() => { cancelSelect(); setUploadVisited(true); setTab("upload"); }}
               accessibilityRole="button"
               accessibilityLabel="Upload"
             >
@@ -933,6 +970,7 @@ function SignInScreen({ onSignedIn }: { onSignedIn: () => void }) {
 }
 
 function TimelineScreen({
+  active,
   selecting,
   selected,
   libraryTick,
@@ -946,6 +984,7 @@ function TimelineScreen({
   onToggle,
   onOpenSearch,
 }: {
+  active: boolean;
   selecting: boolean;
   selected: Set<string>;
   libraryTick: number;
@@ -971,22 +1010,43 @@ function TimelineScreen({
   const [queueOpen, setQueueOpen] = useState(false);
   const [storageUsed, setStorageUsed] = useState<number | null>(null);
 
+  const loadedCount = useRef(0);
+  const loadSeq = useRef(0);
+
+  // A reset refetches every page already on screen, so the list never shrinks under the reader.
   async function load(reset = true) {
-    const params = new URLSearchParams({ sort: "captured", order: "desc" });
-    if (type) params.set("type", type);
-    if (!reset && cursor) params.set("cursor", cursor);
-    const page = await api.listAssets(params);
-    setItems((current) => (reset ? page.items : [...current, ...page.items]));
-    setCursor(page.cursor);
+    const seq = ++loadSeq.current;
+    const target = reset ? loadedCount.current : 0;
+    let next: AssetView[] = reset ? [] : items;
+    let nextCursor = reset ? null : cursor;
+    do {
+      const params = new URLSearchParams({ sort: "captured", order: "desc" });
+      if (type) params.set("type", type);
+      if (nextCursor) params.set("cursor", nextCursor);
+      const page = await api.listAssets(params);
+      if (seq !== loadSeq.current) return;
+      const known = new Set(next.map((item) => item.id));
+      next = [...next, ...page.items.filter((item) => !known.has(item.id))];
+      nextCursor = page.cursor;
+    } while (nextCursor && next.length < target);
+    loadedCount.current = next.length;
+    setItems(next);
+    setCursor(nextCursor);
+    setError("");
   }
 
   useEffect(() => {
+    loadedCount.current = 0;
+  }, [type]);
+
+  useEffect(() => {
+    if (!active) return;
     load(true).catch((err) => setError(err instanceof Error ? err.message : "Could not load timeline"));
     const timer = setInterval(() => {
       load(true).catch(() => undefined);
     }, 8000);
     return () => clearInterval(timer);
-  }, [type, libraryTick]);
+  }, [active, type, libraryTick]);
 
   const syncing = items.some((item) => item.status === "processing");
   const visibleItems = useMemo(
@@ -1088,7 +1148,7 @@ function TimelineScreen({
             <Text style={styles.syncNoticeLabel}>Syncing images</Text>
           </View>
         ) : null}
-        <View onLayout={(event) => setGridWidth(event.nativeEvent.layout.width)}>
+        <View onLayout={(event) => { if (event.nativeEvent.layout.width > 0) setGridWidth(event.nativeEvent.layout.width); }}>
           {groups.map(([key, group]) => (
             <View key={key} style={styles.dayBlock}>
               <View style={styles.dayHeader}>
@@ -1255,7 +1315,7 @@ function AlbumsScreen({ libraryTick, onOpen }: { libraryTick: number; onOpen: (i
             <Text style={styles.headerTextButtonLabel}>Albums</Text>
           </Pressable>
           <Text style={styles.homeTitle}>{active.name}</Text>
-          <View onLayout={(event) => setGridWidth(event.nativeEvent.layout.width)}>
+          <View onLayout={(event) => { if (event.nativeEvent.layout.width > 0) setGridWidth(event.nativeEvent.layout.width); }}>
             <DayGrid
               items={items}
               width={gridWidth}
@@ -1393,7 +1453,7 @@ function FavoritesScreen({
         <Text style={styles.homeTitle}>Favorites</Text>
         <GroupingToggle value={grouping} onChange={onGroupingChange} />
         {error ? <Text style={styles.error}>{error}</Text> : null}
-        <View onLayout={(event) => setGridWidth(event.nativeEvent.layout.width)}>
+        <View onLayout={(event) => { if (event.nativeEvent.layout.width > 0) setGridWidth(event.nativeEvent.layout.width); }}>
           {groups.map(([key, group]) => (
             <View key={key} style={styles.dayBlock}>
               <View style={styles.dayHeader}>
@@ -1493,34 +1553,6 @@ const UploadTile = memo(function UploadTile({
   uploadState?: UploadState;
   uploadPercent?: number;
 }) {
-  const [displayUri, setDisplayUri] = useState(() => peekDisplayUri(item));
-  const [resolving, setResolving] = useState(() => !hasResolvedDisplayUri(item));
-
-  useEffect(() => {
-    const cached = peekDisplayUri(item);
-    if (cached || hasResolvedDisplayUri(item)) {
-      setDisplayUri(cached);
-      setResolving(false);
-      return;
-    }
-    let cancelled = false;
-    setResolving(true);
-    resolveDisplayUri(item)
-      .then((uri) => {
-        if (cancelled) return;
-        setDisplayUri(isDisplayableUri(uri) ? uri : undefined);
-        setResolving(false);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setDisplayUri(undefined);
-        setResolving(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [item.id]);
-
   return (
     <Pressable
       style={[styles.gridTile, { width: size, height: size }, selected && styles.gridTileSelected]}
@@ -1529,13 +1561,8 @@ const UploadTile = memo(function UploadTile({
       accessibilityState={{ selected }}
       accessibilityLabel={item.filename || "Photo"}
     >
-      {displayUri && item.mediaType !== "video" ? <Image source={{ uri: displayUri }} style={styles.tileImage} fadeDuration={0} /> : null}
-      {displayUri && item.mediaType === "video" ? <VideoFrameThumb uri={displayUri} /> : null}
-      {resolving ? (
-        <View style={styles.tileSpinner}>
-          <ActivityIndicator color={colors.navy} size="small" />
-        </View>
-      ) : null}
+      {/* The system photo library supplies a tile-sized still, for videos too. */}
+      <ExpoImage source={item.uri} recyclingKey={item.id} style={styles.tileImage} contentFit="cover" cachePolicy="memory-disk" />
       {uploadState === "waiting" || uploadState === "uploading" ? (
         <View style={styles.tileUploadOverlay} accessibilityLabel="Uploading">
           <ActivityIndicator color={colors.white} size="small" />
@@ -1562,15 +1589,12 @@ const UploadTile = memo(function UploadTile({
   );
 });
 
-function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (update: UploadItem[] | ((current: UploadItem[]) => UploadItem[])) => void }) {
+function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: UploadItem[]; setQueue: (update: UploadItem[] | ((current: UploadItem[]) => UploadItem[])) => void }) {
   const [allowed, setAllowed] = useState(false);
   const [assets, setAssets] = useState<DeviceAsset[]>([]);
   const [libraryTotal, setLibraryTotal] = useState<number | null>(null);
-  const [cursor, setCursor] = useState<string | undefined>();
-  const [hasNext, setHasNext] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [listWidth, setListWidth] = useState(0);
   const [notice, setNotice] = useState("Photos and videos on this phone, including items saved from Google Photos.");
   const [batchIds, setBatchIds] = useState<string[]>([]);
@@ -1578,7 +1602,8 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
   const [settingsOpen, setSettingsOpen] = useState(false);
   const loadingRef = useRef(false);
   const vaultNamesRef = useRef<Set<string>>(new Set());
-  const scrollIdleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const uploadedIdsRef = useRef<Set<string>>(new Set());
+  const loadedRef = useRef<{ total: number; newestId?: string } | null>(null);
   const tileSize = listWidth > 0 ? (listWidth - UPLOAD_GAP * (UPLOAD_COLUMNS - 1)) / UPLOAD_COLUMNS : 0;
   const tileOuter = tileSize > 0 ? tileSize + UPLOAD_GAP : 0;
   const uploading = uploadPhase === "uploading";
@@ -1633,64 +1658,75 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
         ? "Upload 1 item"
         : `Upload ${selected.size} items`;
 
-  const collectPending = useCallback(async (reset: boolean, after?: string) => {
-    const vaultNames = vaultNamesRef.current;
-    const pending: DeviceAsset[] = [];
-    let nextAfter = after;
-    let nextPage = true;
-    let pages = 0;
-    let totalCount = 0;
-    while (nextPage && pending.length < (reset ? 36 : 18) && pages < 10) {
-      const page = await loadDeviceLibrary(reset && pages === 0 ? undefined : nextAfter);
-      pending.push(...page.assets.filter((asset) => !deviceAssetInVault(asset, vaultNames)));
-      nextAfter = page.endCursor;
-      nextPage = page.hasNextPage;
-      totalCount = page.totalCount;
-      pages += 1;
-    }
-    return { pending, endCursor: nextAfter, hasNextPage: nextPage, totalCount };
-  }, []);
-
-  const refresh = useCallback(async (reset = true) => {
+  // Loads the whole library once. Later refreshes keep the grid in place until the new list is ready.
+  const refresh = useCallback(async () => {
     if (loadingRef.current) return;
     loadingRef.current = true;
-    if (reset) setLoading(true);
-    else setLoadingMore(true);
+    const firstLoad = !loadedRef.current;
+    setLoading(true);
     try {
       const granted = await requestLibraryAccess();
       setAllowed(granted);
       if (!granted) {
+        loadedRef.current = null;
         setAssets([]);
         setSelected(new Set());
         setNotice("Photo library access is off. Enable it in Settings to upload from this phone.");
         return;
       }
       setNotice("Photos and videos on this phone, including items saved from Google Photos.");
-      if (reset) {
-        vaultNamesRef.current = await loadVaultFileNames().catch(() => new Set<string>());
+      vaultNamesRef.current = await loadVaultFileNames().catch(() => vaultNamesRef.current);
+      let next: DeviceAsset[] = [];
+      let after: string | undefined;
+      let newestId: string | undefined;
+      let hasNext = true;
+      let total = 0;
+      while (hasNext) {
+        const page = await loadDeviceLibrary(after, after ? 500 : 90);
+        newestId ??= page.assets[0]?.id;
+        next = [...next, ...page.assets.filter((asset) => !deviceAssetInVault(asset, vaultNamesRef.current))];
+        total = page.totalCount;
+        hasNext = page.hasNextPage && page.assets.length > 0;
+        after = page.endCursor;
+        if (firstLoad) {
+          setAssets(next);
+          setLibraryTotal(total);
+        }
       }
-      const page = await collectPending(reset, reset ? undefined : cursor);
-      setAssets((current) => (reset ? page.pending : [...current, ...page.pending]));
-      setLibraryTotal(page.totalCount);
-      setCursor(page.endCursor);
-      setHasNext(page.hasNextPage);
-      if (reset) setSelected(new Set());
+      const available = new Set(next.map((asset) => asset.id));
+      setAssets(next);
+      setLibraryTotal(total);
+      setSelected((current) => new Set([...current].filter((id) => available.has(id))));
+      loadedRef.current = { total, newestId };
     } finally {
       loadingRef.current = false;
       setLoading(false);
-      setLoadingMore(false);
     }
-  }, [collectPending, cursor]);
-
-  useEffect(() => {
-    refresh(true).catch((err) => setNotice(err instanceof Error ? err.message : "Could not read the photo library"));
   }, []);
 
+  const reload = useCallback(() => {
+    refresh().catch((err) => setNotice(err instanceof Error ? err.message : "Could not read the photo library"));
+  }, [refresh]);
+
+  // Coming back to this tab only reloads when the phone's library has changed.
   useEffect(() => {
-    return () => {
-      if (scrollIdleTimer.current) clearTimeout(scrollIdleTimer.current);
-      setDisplayUriWorkPaused(false);
-    };
+    if (!active) return;
+    const loaded = loadedRef.current;
+    if (!loaded) {
+      reload();
+      return;
+    }
+    loadDeviceLibrary(undefined, 1)
+      .then((page) => {
+        if (page.totalCount !== loaded.total || page.assets[0]?.id !== loaded.newestId) reload();
+      })
+      .catch(() => undefined);
+  }, [active, reload]);
+
+  const dropUploaded = useCallback(() => {
+    const uploaded = uploadedIdsRef.current;
+    uploadedIdsRef.current = new Set();
+    if (uploaded.size) setAssets((current) => current.filter((asset) => !uploaded.has(asset.id)));
   }, []);
 
   useEffect(() => {
@@ -1698,10 +1734,10 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
     const timer = setTimeout(() => {
       setUploadPhase("idle");
       setBatchIds([]);
-      refresh(true).catch(() => undefined);
+      dropUploaded();
     }, 1800);
     return () => clearTimeout(timer);
-  }, [refresh, uploadPhase]);
+  }, [dropUploaded, uploadPhase]);
 
   const toggle = useCallback((id: string) => {
     hapticSelect();
@@ -1711,14 +1747,6 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
       else next.add(id);
       return next;
     });
-  }, []);
-
-  const markScrolling = useCallback(() => {
-    setDisplayUriWorkPaused(true);
-    if (scrollIdleTimer.current) clearTimeout(scrollIdleTimer.current);
-    scrollIdleTimer.current = setTimeout(() => {
-      setDisplayUriWorkPaused(false);
-    }, 140);
   }, []);
 
   const gridItems = useMemo<UploadGridItem[]>(() => {
@@ -1749,16 +1777,18 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
     );
   }, [selected, tileSize, toggle, uploadById]);
 
-  const getItemLayout = useCallback((_: ArrayLike<UploadGridItem> | null | undefined, index: number) => ({
+  // With numColumns, FlatList passes a row index here, not an item index.
+  const getItemLayout = useCallback((_: ArrayLike<UploadGridItem> | null | undefined, row: number) => ({
     length: tileOuter,
-    offset: tileOuter * Math.floor(index / UPLOAD_COLUMNS),
-    index,
+    offset: tileOuter * row,
+    index: row,
   }), [tileOuter]);
 
   function dismissUploadStatus() {
     if (uploadPhase === "uploading") return;
     setUploadPhase("idle");
     setBatchIds([]);
+    dropUploaded();
   }
 
   function clearSelection() {
@@ -1793,7 +1823,10 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
             setQueue((current) => [updated, ...current.filter((entry) => entry.id !== updated.id)]);
           });
           if (result.state === "failed") failedCount += 1;
-          else uploadedNames.push(local.fileName.toLowerCase());
+          else {
+            uploadedNames.push(local.fileName.toLowerCase());
+            uploadedIdsRef.current.add(asset.id);
+          }
         } catch (err) {
           failedCount += 1;
           const failed: UploadItem = {
@@ -1845,7 +1878,7 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
           ) : null}
           <Pressable
             style={styles.iconButton}
-            onPress={() => refresh(true).catch((err) => setNotice(err instanceof Error ? err.message : "Could not read the photo library"))}
+            onPress={reload}
             accessibilityRole="button"
             accessibilityLabel={allowed ? "Refresh library" : "Allow photo access"}
           >
@@ -1888,14 +1921,14 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
           </View>
         </Pressable>
       ) : null}
-      <View style={styles.libraryList} onLayout={(event) => setListWidth(event.nativeEvent.layout.width)}>
+      <View style={styles.libraryList} onLayout={(event) => { if (event.nativeEvent.layout.width > 0) setListWidth(event.nativeEvent.layout.width); }}>
         {!allowed && !loading ? (
           <View style={styles.libraryLoading}>
-            <Pressable style={styles.primary} onPress={() => refresh(true).catch((err) => setNotice(err instanceof Error ? err.message : "Could not read the photo library"))}>
+            <Pressable style={styles.primary} onPress={reload}>
               <Text style={styles.primaryLabel}>Allow photo access</Text>
             </Pressable>
           </View>
-        ) : loading || tileSize === 0 ? (
+        ) : (loading && !assets.length) || tileSize === 0 ? (
           <View style={styles.libraryLoading}>
             <ActivityIndicator color={colors.navy} />
           </View>
@@ -1906,20 +1939,11 @@ function UploadScreen({ queue, setQueue }: { queue: UploadItem[]; setQueue: (upd
             keyExtractor={(item) => item.id}
             numColumns={UPLOAD_COLUMNS}
             columnWrapperStyle={styles.uploadRow}
-            initialNumToRender={9}
-            maxToRenderPerBatch={6}
-            updateCellsBatchingPeriod={50}
-            windowSize={5}
-            removeClippedSubviews
+            initialNumToRender={8}
+            maxToRenderPerBatch={10}
+            windowSize={15}
             getItemLayout={getItemLayout}
-            onScroll={markScrolling}
-            scrollEventThrottle={16}
-            onEndReachedThreshold={0.4}
-            onEndReached={() => {
-              if (hasNext && !loadingMore) refresh(false).catch(() => undefined);
-            }}
             ListEmptyComponent={<Text style={styles.emptyCopy}>Every photo and video on this phone is already in your vault.</Text>}
-            ListFooterComponent={loadingMore ? <ActivityIndicator color={colors.navy} style={styles.libraryFooter} /> : undefined}
             renderItem={renderItem}
           />
         )}
@@ -2179,8 +2203,6 @@ function ViewerScreen({
           getItemLayout={(_, itemIndex) => ({ length: 52, offset: 52 * itemIndex, index: itemIndex })}
           onScrollToIndexFailed={() => undefined}
           renderItem={({ item }) => {
-            const thumb = tileStillUrl(item);
-            const proxy = item.type === "video" ? mediaUrl(item, "proxy") : null;
             const active = item.id === asset.id;
             return (
               <Pressable
@@ -2189,7 +2211,7 @@ function ViewerScreen({
                 accessibilityLabel={item.fileName}
                 style={[styles.viewerThumb, active && styles.viewerThumbActive]}
               >
-                {thumb ? <Image source={{ uri: thumb }} style={styles.tileImage} /> : proxy ? <VideoFrameThumb uri={proxy} /> : <View style={styles.viewerThumbEmpty} />}
+                <VaultThumb asset={item} />
               </Pressable>
             );
           }}
@@ -2286,6 +2308,7 @@ function ViewerTool({ label, glyph, onPress, danger }: { label: string; glyph: s
 const styles = StyleSheet.create({
   shell: { flex: 1, backgroundColor: colors.white },
   body: { flex: 1 },
+  keptHidden: { opacity: 0, zIndex: -1 },
   page: { padding: 16, paddingBottom: 32 },
   pageFlex: { flex: 1, paddingHorizontal: 20, paddingTop: 8, paddingBottom: 8 },
   uploadPage: { backgroundColor: colors.white },
@@ -2427,7 +2450,6 @@ const styles = StyleSheet.create({
   tileFailMark: { position: "absolute", right: 6, top: 6, width: 22, height: 22, borderRadius: 11, backgroundColor: colors.danger, alignItems: "center", justifyContent: "center" },
   tileFailLabel: { color: colors.white, fontWeight: "800", fontSize: 13 },
   libraryLoading: { flex: 1, alignItems: "center", justifyContent: "center" },
-  libraryFooter: { marginVertical: 12 },
   tileNote: { color: colors.ink, fontSize: 11, fontWeight: "600", textAlign: "center" },
   badge: { position: "absolute", right: 4, bottom: 4, color: "#fff", backgroundColor: "rgba(42,36,32,0.82)", paddingHorizontal: 4, fontSize: 11 },
   selectDot: { position: "absolute", top: 8, left: 8, width: 22, height: 22, borderRadius: 11, borderWidth: 2, borderColor: colors.white, backgroundColor: "rgba(255,255,255,0.28)", alignItems: "center", justifyContent: "center" },
@@ -2454,7 +2476,6 @@ const styles = StyleSheet.create({
   viewerStrip: { paddingHorizontal: 16, gap: 8, alignItems: "center" },
   viewerThumb: { width: 44, height: 44, borderRadius: 8, overflow: "hidden", backgroundColor: colors.placeholder, borderWidth: 2, borderColor: "transparent" },
   viewerThumbActive: { borderColor: colors.navy },
-  viewerThumbEmpty: { flex: 1, backgroundColor: colors.placeholder },
   viewerHint: { color: colors.navySoft, fontSize: 12, textAlign: "center", marginTop: 10 },
   viewerToolbar: { flexDirection: "row", justifyContent: "space-around", alignItems: "flex-start", paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline },
   viewerTool: { minWidth: 64, minHeight: 52, alignItems: "center", justifyContent: "center", gap: 4 },
