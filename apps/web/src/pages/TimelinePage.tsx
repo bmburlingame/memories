@@ -41,14 +41,20 @@ export function TimelinePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [type, sort, order]);
 
+  const syncing = items.some((item) => item.status === "processing");
+  const visibleItems = useMemo(
+    () => items.filter((item) => item.status !== "processing"),
+    [items],
+  );
+
   const groups = useMemo(() => {
     const map = new Map<string, AssetView[]>();
-    for (const item of items) {
+    for (const item of visibleItems) {
       const key = (sort === "uploaded" ? item.uploadedAt : item.capturedAt).slice(0, 10);
       map.set(key, [...(map.get(key) ?? []), item]);
     }
     return [...map.entries()];
-  }, [items, sort]);
+  }, [visibleItems, sort]);
 
   return (
     <div>
@@ -73,6 +79,12 @@ export function TimelinePage() {
           <option value="uploaded:asc">Upload date, oldest</option>
         </select>
       </div>
+      {syncing && (
+        <div className="sync-notice" role="status" aria-live="polite">
+          <span className="sync-spinner" aria-hidden="true" />
+          Syncing images
+        </div>
+      )}
       {error && <p style={{ color: "var(--danger)" }}>{error}</p>}
       {groups.map(([day, group]) => (
         <section key={day}>
@@ -84,7 +96,7 @@ export function TimelinePage() {
             {group.map((item) => (
               <button key={item.id} className="tile" onClick={() => navigate(`/viewer/${item.id}`)}>
                 {item.thumbUrl ? <img src={item.thumbUrl} alt="" /> : null}
-                {item.status !== "ready" && <span className="needs">{item.status === "needs_attention" ? "Needs attention" : "Processing"}</span>}
+                {item.status === "needs_attention" && <span className="needs">Needs attention</span>}
                 {item.type === "video" && durationLabel(item.durationSec) && <span className="badge">{durationLabel(item.durationSec)}</span>}
               </button>
             ))}
@@ -92,7 +104,7 @@ export function TimelinePage() {
         </section>
       ))}
       {cursor && <button className="ghost" onClick={() => load(false)}>Load more</button>}
-      {!items.length && !error && <p className="muted">No photos or videos yet. Upload something to start the timeline.</p>}
+      {!visibleItems.length && !syncing && !error && <p className="muted">No photos or videos yet. Upload something to start the timeline.</p>}
     </div>
   );
 }
