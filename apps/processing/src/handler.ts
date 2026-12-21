@@ -318,7 +318,7 @@ async function withFaces(asset: Asset): Promise<Asset> {
 /** The upright JPEG used for scanning. Assets processed before it existed fall back to their preview or poster. */
 async function scanImage(asset: Asset): Promise<Buffer> {
   const keys = derivedKeys(asset.id);
-  const saved = await firstDerived([`derived/${asset.id}/scan.jpg`]);
+  const saved = await getDerived(`derived/${asset.id}/scan.jpg`).catch(() => null);
   if (saved) return saved;
   return sharp(await getDerived(asset.type === "photo" ? keys.preview : keys.poster)).jpeg({ quality: 85 }).toBuffer();
 }
