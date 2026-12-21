@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import type { AssetView, ScanLabel } from "@photovault/shared";
+import type { AssetFace, AssetView, Person, ScanLabel } from "@photovault/shared";
 import { api } from "../api";
 import { AlbumsGlyph, BackGlyph, CloseGlyph, ForwardGlyph, HeartGlyph, InfoGlyph, MoreGlyph, RestoreGlyph, ShareGlyph, TrashGlyph } from "../components/Glyphs";
+import { FaceCrop } from "../components/FaceCrop";
+import { NameSheet } from "../components/NameSheet";
 import { Sheet } from "../components/Sheet";
 import { AssetImage } from "../components/Tiles";
 import { saveAssetToDevice, shareAsset } from "../device-files";
@@ -37,7 +39,14 @@ function scanStatusLabel(asset: AssetView) {
 const withConfidence = (name: string, confidence: number) => `${name} (${Math.round(confidence)}%)`;
 const labelList = (labels: ScanLabel[]) => labels.map((item) => withConfidence(item.name, item.confidence)).join(", ") || "None";
 
-function InfoSheet({ asset, onClose }: { asset: AssetView; onClose: () => void }) {
+function InfoSheet({ asset, onClose, onNameFace }: { asset: AssetView; onClose: () => void; onNameFace: (face: AssetFace) => void }) {
+  const [people, setPeople] = useState<Person[]>([]);
+  const faces = asset.faces ?? [];
+  const hasFaces = faces.length > 0;
+  useEffect(() => {
+    if (hasFaces) api.listPeople().then((result) => setPeople(result.people)).catch(() => undefined);
+  }, [hasFaces]);
+
   const rows: [string, ReactNode][] = [
     ["Date taken", takenLabel(asset)],
     ["Uploaded", new Date(asset.uploadedAt).toLocaleString()],
@@ -57,6 +66,19 @@ function InfoSheet({ asset, onClose }: { asset: AssetView; onClose: () => void }
   if (asset.hasDuplicates) rows.push(["Duplicates", `${asset.duplicateCount} extra ${asset.duplicateCount === 1 ? "copy" : "copies"} stored`]);
   return (
     <Sheet title="Info" onClose={onClose}>
+      {hasFaces ? (
+        <div className="face-row" role="group" aria-label="People in this photo">
+          {faces.map((face) => {
+            const name = people.find((person) => person.id === face.personId)?.name;
+            return (
+              <button key={face.id} type="button" onClick={() => onNameFace(face)}>
+                <FaceCrop asset={asset} face={face} size={64} />
+                <span>{name || "Add name"}</span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
       <dl className="info-list">
         {rows.map(([term, value]) => <div key={term}><dt>{term}</dt><dd>{value}</dd></div>)}
       </dl>
@@ -92,6 +114,7 @@ export function ViewerPage() {
   const [neighbors, setNeighbors] = useState<AssetView[]>(vault.viewerItems);
   const [error, setError] = useState("");
   const [sheet, setSheet] = useState<"info" | "more" | null>(null);
+  const [namingFace, setNamingFace] = useState<AssetFace | null>(null);
   const [zoomed, setZoomed] = useState(false);
   const [busy, setBusy] = useState(false);
   const touchX = useRef<number | null>(null);
@@ -304,7 +327,32 @@ export function ViewerPage() {
           </Tool>
         )}
       </div>
-      {sheet === "info" ? <InfoSheet asset={asset} onClose={closeSheet} /> : null}
+      {sheet === "info" ? (
+        <InfoSheet
+          asset={asset}
+          onClose={closeSheet}
+          onNameFace={(face) => {
+            setSheet(null);
+            setNamingFace(face);
+          }}
+        />
+      ) : null}
+      {namingFace ? (
+        <NameSheet
+          asset={asset}
+          face={namingFace}
+          allowCorrection
+          onClose={() => {
+            setNamingFace(null);
+            setSheet("info");
+          }}
+          onSaved={() => {
+            setNamingFace(null);
+            setSheet("info");
+            api.getAsset(asset.id).then((detail) => setAsset((current) => (current?.id === asset.id ? detail.asset : current))).catch(() => undefined);
+          }}
+        />
+      ) : null}
       {sheet === "more" ? (
         <Sheet title={asset.type === "video" ? "Video" : "Photo"} onClose={closeSheet}>
           <button

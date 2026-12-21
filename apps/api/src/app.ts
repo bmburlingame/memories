@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
+  MemoryRows,
   PAGE_SIZE,
+  PeopleStore,
   decodeCursor,
   derivedKeys,
   encodeCursor,
@@ -41,11 +43,16 @@ export interface HttpResponse {
   cookies?: string[];
 }
 
+function nameFrom(body: unknown): string {
+  return String((body as { name?: string })?.name ?? "").trim().slice(0, 100);
+}
+
 export class VaultApp {
   constructor(
     private readonly catalog: Catalog,
     private readonly store: ObjectStore,
     private readonly config: AppConfig,
+    private readonly people = new PeopleStore(new MemoryRows()),
   ) {}
 
   async handle(req: HttpRequest): Promise<HttpResponse> {
@@ -82,6 +89,11 @@ export class VaultApp {
     if (req.method === "POST" && favorite) return this.setFavorite(favorite[1], req.body);
     const folderMove = path.match(/\/assets\/([^/]+)\/folder$/);
     if (req.method === "POST" && folderMove) return this.setFolder(folderMove[1], req.body);
+    if (req.method === "GET" && path.endsWith("/people")) return { status: 200, body: { people: await this.people.listPeople() } };
+    const person = path.match(/\/people\/([^/]+)$/);
+    if (req.method === "POST" && person) return this.namePerson(person[1], req.body);
+    const face = path.match(/\/faces\/([^/]+)\/person$/);
+    if (req.method === "POST" && face) return this.reassignFace(face[1], req.body);
     if (req.method === "GET" && path.endsWith("/folders")) return this.listFolders();
     if (req.method === "POST" && path.endsWith("/folders")) return this.createFolder(req.body);
     if (req.method === "GET" && path.endsWith("/trash")) return this.listTrash(req.query);
@@ -291,6 +303,16 @@ export class VaultApp {
     const asset = await this.catalog.setFolder(id, folderId);
     if (!asset) return { status: 404, body: { error: "not found" } };
     return { status: 200, body: { asset: await this.toSignedView(asset) } };
+  }
+
+  private async namePerson(id: string, body: unknown): Promise<HttpResponse> {
+    const person = await this.people.rename(this.catalog, id, nameFrom(body));
+    return person ? { status: 200, body: { person } } : { status: 404, body: { error: "person not found" } };
+  }
+
+  private async reassignFace(id: string, body: unknown): Promise<HttpResponse> {
+    const person = await this.people.reassignFace(this.catalog, id, nameFrom(body));
+    return person ? { status: 200, body: { person } } : { status: 404, body: { error: "face not found" } };
   }
 
   private async listFolders(): Promise<HttpResponse> {

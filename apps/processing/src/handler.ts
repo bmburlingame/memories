@@ -12,15 +12,18 @@ import {
   derivedKeys,
   emptyScan,
   isHiddenDuplicate,
+  PeopleStore,
   scanSearchText,
   type Asset,
   type AssetType,
 } from "@photovault/shared";
 import sharp from "sharp";
 import { readCaptureMetadata } from "./capture-metadata.js";
-import { applyScan, scanAsset } from "./enrich.js";
+import { DynamoRows } from "./dynamo-rows.js";
+import { applyScan, enrichEnabled, scanAsset } from "./enrich.js";
 import { decodePhotoBytes } from "./heic.js";
 import { differenceHash } from "./perceptual-hash.js";
+import { rekognitionFaces } from "./rekognition-faces.js";
 
 const tableName = process.env.TABLE_NAME ?? "photovault";
 const originalsBucket = process.env.ORIGINALS_BUCKET ?? "";
@@ -29,11 +32,15 @@ const backupBucket = process.env.BACKUP_BUCKET ?? "";
 const backupRegion = process.env.BACKUP_REGION ?? "us-west-2";
 const mediaConvertRole = process.env.MEDIACONVERT_ROLE ?? "";
 
+const faceCollection = process.env.FACE_COLLECTION ?? "";
+
 const s3 = new S3Client({});
 const backupS3 = new S3Client({ region: backupRegion });
 const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
   marshallOptions: { removeUndefinedValues: true },
 });
+
+const people = new PeopleStore(new DynamoRows(tableName, doc));
 
 interface StepEvent {
   step: string;
@@ -61,6 +68,8 @@ export async function handler(event: StepEvent) {
       return markReady(requireAssetId(event));
     case "enrich":
       return enrich(requireAssetId(event));
+    case "scan_faces":
+      return scanFaces(requireAssetId(event));
     case "mark_needs_attention":
       return markNeedsAttention(requireAssetId(event));
     default:
@@ -294,9 +303,40 @@ async function enrich(assetId: string) {
     scanKey: `derived/${assetId}/scan.jpg`,
   });
   let updated = applyScan({ ...asset, perceptualHash }, scan);
+  try {
+    updated = await withFaces(updated);
+  } catch (error) {
+    // Labels and text are still worth saving. The asset keeps faces = null, so the backfill script retries it.
+    console.error("Face scan failed", assetId, error);
+  }
   updated = await consolidateNearDuplicate(updated);
   await putAsset(updated);
   return { assetId, enrichStatus: updated.enrichStatus, duplicateOf: updated.duplicateOf };
+}
+
+async function withFaces(asset: Asset): Promise<Asset> {
+  if (!enrichEnabled() || !faceCollection) return asset;
+  const faces = asset.faces
+    ?? await people.recognize(rekognitionFaces({ collectionId: faceCollection, assetId: asset.id, image: await scanImage(asset) }), asset.id);
+  return { ...asset, faces, searchText: await people.searchText(asset, faces) };
+}
+
+/** The upright JPEG used for scanning. Assets processed before it existed fall back to their preview or poster. */
+async function scanImage(asset: Asset): Promise<Buffer> {
+  const keys = derivedKeys(asset.id);
+  const saved = await firstDerived([`derived/${asset.id}/scan.jpg`]);
+  if (saved) return saved;
+  return sharp(await getDerived(asset.type === "photo" ? keys.preview : keys.poster)).jpeg({ quality: 85 }).toBuffer();
+}
+
+/** Finds faces in an asset that was scanned before face matching existed. */
+async function scanFaces(assetId: string) {
+  const asset = await requireAsset(assetId);
+  if (asset.faces) return { assetId, faces: asset.faces.length, skipped: true };
+  const updated = await withFaces(asset);
+  if (!updated.faces) throw new Error("Face scanning is turned off");
+  await putAsset(updated);
+  return { assetId, faces: updated.faces.length };
 }
 
 async function consolidateNearDuplicate(asset: Asset): Promise<Asset> {
@@ -348,6 +388,7 @@ function normalizeProcessingAsset(item: Record<string, unknown>): Asset {
     ...(item as unknown as Asset),
     id,
     scan,
+    faces: (item.faces as Asset["faces"]) ?? null,
     searchText: String(item.searchText ?? scanSearchText(scan, String(item.fileName ?? ""))),
     perceptualHash: (item.perceptualHash as string | null) ?? null,
     canonicalId: String(item.canonicalId ?? id),

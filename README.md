@@ -10,6 +10,7 @@ The web app stays at https://dbiyqheqrj3oo.cloudfront.net. The mobile app talks 
 - Timeline, albums, search, favorites, and full-screen viewer on web and mobile
 - Upload from the mobile app
 - Trash and duplicate review on the web app
+- People on the web app: faces found by the scan are grouped, and a name applies to matching photos now and later
 - Soft delete only. Originals stay in S3. There is no permanent-delete control
 - Processing placeholders on the timeline until a thumbnail exists
 - Uploads are scanned for labels, objects, and text. Local review uses a labeled development scan; deployed processing uses Amazon Rekognition
@@ -57,6 +58,14 @@ infra/app          us-east-1 application stack
 scripts/           AWS login, user creation, Terraform validate
 tests/             Duplicate, trash, timeline, IAM policy tests
 ```
+
+## People
+
+The scan indexes faces in an Amazon Rekognition collection (`photovault-faces`) and matches each new face against the ones already seen. The collection holds face signatures, not images. Giving two groups the same name combines them. Names are part of each asset's search text, so search finds them on web and mobile.
+
+After deploying face matching for the first time, run `./scripts/backfill-faces.sh` to check photos that were scanned earlier. It is safe to run again.
+
+There is no face detector in local review. File names stand in for one: `person-a-person-b-beach.jpg` has two faces, and `person-a` matches in every other file.
 
 ## Uploading
 

@@ -30,14 +30,14 @@ export function SearchPage() {
         type="search"
         value={query}
         onChange={(event) => setParams(event.target.value ? { q: event.target.value } : {}, { replace: true })}
-        placeholder="Search by filename, date, or label"
+        placeholder="Search by name, filename, date, or label"
         aria-label="Search"
         autoFocus
       />
       {error ? <p className="error-copy">{error}</p> : null}
       <TileGrid items={visible} onOpen={(id) => openViewer(id, visible)} />
       {items && !visible.length && !error ? (
-        <p className="muted empty-copy">{query.trim() ? "No matching photos or videos." : "Search your library by filename or date."}</p>
+        <p className="muted empty-copy">{query.trim() ? "No matching photos or videos." : "Search your library by name, filename, or date."}</p>
       ) : null}
     </div>
   );

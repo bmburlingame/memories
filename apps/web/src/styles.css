@@ -102,7 +102,7 @@ span.check-mark { pointer-events: none; }
 
 /* Bottom bars */
 .bottom-bar, .action-bar { position: fixed; left: 0; right: 0; bottom: 0; background: var(--surface); border-top: 1px solid var(--line); }
-.bottom-bar { z-index: 10; display: grid; grid-template-columns: repeat(4, 1fr); align-items: end; padding: 10px 0 calc(8px + env(safe-area-inset-bottom)); }
+.bottom-bar { z-index: 10; display: grid; grid-template-columns: repeat(5, 1fr); align-items: end; padding: 10px 0 calc(8px + env(safe-area-inset-bottom)); }
 .tab-item { min-height: 44px; display: grid; justify-items: center; align-content: center; gap: 4px; color: var(--muted); font-size: 11px; }
 .tab-item.active { color: var(--navy); font-weight: 700; }
 .tab-item.active svg { stroke-width: 2.3; }
@@ -125,6 +125,22 @@ span.check-mark { pointer-events: none; }
 
 /* Albums */
 .album-row { min-height: 52px; display: flex; align-items: center; border-bottom: 1px solid var(--line); font-size: 18px; font-weight: 600; }
+
+/* People */
+.face-crop { position: relative; display: block; flex: none; border-radius: 50%; overflow: hidden; background: var(--tile); }
+.face-crop img { position: absolute; max-width: none; }
+.people-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 20px 12px; }
+.person-card { display: grid; justify-items: center; align-content: start; gap: 4px; text-align: center; font-size: 13px; min-width: 0; }
+.person-card a { border-radius: 50%; }
+.person-card strong { font-size: 15px; line-height: 32px; overflow-wrap: anywhere; }
+.add-name { min-height: 32px; border: 0; border-radius: 999px; background: var(--track); padding: 0 12px; font-weight: 700; }
+.person-header { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; margin: 4px 0 18px; }
+.person-header h1 { margin: 0; font-size: 28px; font-weight: 800; overflow-wrap: anywhere; }
+.person-header > div { flex: 1; min-width: 120px; }
+.face-row { display: flex; gap: 12px; overflow-x: auto; padding: 4px 0 8px; }
+.face-row button { flex: none; width: 80px; border: 0; background: none; padding: 0; display: grid; justify-items: center; gap: 6px; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.name-face { display: grid; justify-items: center; }
+.name-suggestions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* Duplicates */
 .group-summary { font-weight: 700; }

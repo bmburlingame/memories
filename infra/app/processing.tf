@@ -3,6 +3,11 @@ resource "aws_cloudwatch_log_group" "processing" {
   retention_in_days = 30
 }
 
+# Face signatures used to recognize the same individual across photos. No images are stored here.
+resource "aws_rekognition_collection" "faces" {
+  collection_id = "${var.project_name}-faces"
+}
+
 resource "aws_lambda_function" "processing" {
   function_name = "${var.project_name}-processing"
   role          = aws_iam_role.processing.arn
@@ -21,6 +26,7 @@ resource "aws_lambda_function" "processing" {
       MEDIACONVERT_ROLE = aws_iam_role.mediaconvert.arn
       ENABLE_ENRICH     = var.enable_enrich ? "true" : "false"
       SCAN_MODE         = "aws"
+      FACE_COLLECTION   = aws_rekognition_collection.faces.collection_id
     }
   }
 

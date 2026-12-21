@@ -1,6 +1,8 @@
 import type { APIGatewayProxyHandlerV2 } from "aws-lambda";
+import { PeopleStore } from "@photovault/shared";
 import { VaultApp } from "./app.js";
 import { DynamoCatalog } from "./dynamo-catalog.js";
+import { DynamoRows } from "./dynamo-rows.js";
 import { loadPrivateKey } from "./cookies.js";
 import { fetchGooglePhotosMedia } from "./google-photos-media.js";
 import { AwsObjectStore } from "./s3.js";
@@ -25,7 +27,7 @@ async function getApp(): Promise<VaultApp> {
     cookieDomain: process.env.COOKIE_DOMAIN ?? "",
     keyPairId: process.env.CLOUDFRONT_KEY_PAIR_ID ?? "",
     privateKeyPem,
-  });
+  }, new PeopleStore(new DynamoRows(table)));
   return cached;
 }
 

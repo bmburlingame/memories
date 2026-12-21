@@ -56,7 +56,7 @@ variable "break_glass_role_name" {
 }
 
 variable "enable_enrich" {
-  description = "Scan uploaded photos and videos and store labels, objects, and text."
+  description = "Scan uploaded photos and videos and store labels, objects, text, and faces."
   type        = bool
   default     = true
 }

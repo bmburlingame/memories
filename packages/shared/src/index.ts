@@ -1,3 +1,7 @@
+import type { AssetFace } from "./people.js";
+
+export * from "./people.js";
+
 export const PAGE_SIZE = 60;
 export const UNFILED_FOLDER_ID = "UNFILED";
 export const PART_SIZE_BYTES = 8 * 1024 * 1024;
@@ -62,6 +66,8 @@ export interface Asset {
   enrichStatus: EnrichStatus;
   favorite: boolean;
   scan: ScanResult | null;
+  /** Null until the asset has been checked for faces. */
+  faces: AssetFace[] | null;
   searchText: string;
   perceptualHash: string | null;
   canonicalId: string;
@@ -162,8 +168,8 @@ export function emptyScan(status: EnrichStatus = "pending"): ScanResult {
   return { status, labels: [], objects: [], text: [] };
 }
 
-export function scanSearchText(scan: ScanResult | null | undefined, fileName = ""): string {
-  const parts = [fileName];
+export function scanSearchText(scan: ScanResult | null | undefined, fileName = "", names: string[] = []): string {
+  const parts = [fileName, ...names];
   if (scan) {
     for (const label of scan.labels) parts.push(label.name);
     for (const object of scan.objects) parts.push(object.name);

@@ -1,7 +1,8 @@
-import { derivedKeys, emptyScan, scanSearchText, type Asset, type ScanLabel, type ScanResult } from "@photovault/shared";
+import { derivedKeys, emptyScan, scanSearchText, type Asset, type PeopleStore, type ScanLabel, type ScanResult } from "@photovault/shared";
 import sharp from "sharp";
 import type { Catalog } from "./catalog.js";
 import { attachPerceptualDuplicate } from "./duplicates.js";
+import { localDevFaces } from "./local-faces.js";
 import type { MemoryObjectStore } from "./s3.js";
 
 function label(name: string, confidence: number): ScanLabel {
@@ -70,7 +71,7 @@ async function differenceHash(bytes: Buffer): Promise<string> {
   return BigInt(`0b${bits || "0"}`).toString(16).padStart(16, "0");
 }
 
-export async function processLocalAsset(catalog: Catalog, store: MemoryObjectStore, assetId: string): Promise<Asset | null> {
+export async function processLocalAsset(catalog: Catalog, store: MemoryObjectStore, assetId: string, people?: PeopleStore): Promise<Asset | null> {
   const asset = await catalog.getAsset(assetId);
   if (!asset) return null;
   const original = await store.getBytes(asset.originalKey);
@@ -112,6 +113,10 @@ export async function processLocalAsset(catalog: Catalog, store: MemoryObjectSto
     enrichStatus: scan.status,
     searchText: scanSearchText(scan, asset.fileName),
   };
+  if (people) {
+    const faces = asset.faces ?? (await people.recognize(localDevFaces(assetId, asset.fileName), assetId));
+    updated = { ...updated, faces, searchText: await people.searchText(updated, faces) };
+  }
   await catalog.putAsset(updated);
   updated = await attachPerceptualDuplicate(catalog, updated);
   return updated;

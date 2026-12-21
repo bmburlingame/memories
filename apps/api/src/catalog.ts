@@ -147,6 +147,7 @@ export function newAsset(
     capturedAtSource: "upload",
     favorite: false,
     scan: emptyScan("pending"),
+    faces: null,
     searchText: scanSearchText(null, partial.fileName),
     perceptualHash: null,
     canonicalId: partial.id,
@@ -175,6 +176,7 @@ export function normalizeAsset(asset: Asset): Asset {
   return {
     ...asset,
     scan,
+    faces: asset.faces ?? null,
     searchText: asset.searchText || scanSearchText(scan, asset.fileName),
     perceptualHash: asset.perceptualHash ?? null,
     canonicalId: asset.canonicalId || asset.id,

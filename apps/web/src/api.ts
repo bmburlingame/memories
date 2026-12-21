@@ -1,4 +1,4 @@
-import type { AssetView, Folder, TimelinePage } from "@photovault/shared";
+import type { AssetView, Folder, Person, TimelinePage } from "@photovault/shared";
 import { config } from "./config";
 import { getToken } from "./auth";
 
@@ -51,6 +51,9 @@ export const api = {
     if (!body.asset) throw new Error("Favorites are unavailable until the vault API is updated.");
     return { asset: body.asset };
   },
+  listPeople: () => request<{ people: Person[] }>("/people"),
+  renamePerson: (id: string, name: string) => request<{ person: Person }>(`/people/${id}`, { method: "POST", body: JSON.stringify({ name }) }),
+  reassignFace: (id: string, name: string) => request<{ person: Person }>(`/faces/${id}/person`, { method: "POST", body: JSON.stringify({ name }) }),
   listFolders: async () => {
     const body = await request<{ folders?: Folder[] }>("/folders");
     if (!Array.isArray(body.folders)) throw new Error(ALBUMS_UNAVAILABLE);

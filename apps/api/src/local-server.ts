@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
+import { MemoryRows, PeopleStore } from "@photovault/shared";
 import { VaultApp } from "./app.js";
 import { fetchGooglePhotosMedia } from "./google-photos-media.js";
 import { processLocalAsset } from "./local-processing.js";
@@ -8,6 +9,7 @@ import { MemoryObjectStore } from "./s3.js";
 
 const catalog = new MemoryCatalog();
 const store = new MemoryObjectStore();
+const people = new PeopleStore(new MemoryRows());
 const port = Number(process.env.PORT ?? 8787);
 store.publicBase = `http://localhost:${port}`;
 const app = new VaultApp(catalog, store, {
@@ -15,7 +17,7 @@ const app = new VaultApp(catalog, store, {
   cookieDomain: "",
   keyPairId: "",
   privateKeyPem: "",
-});
+}, people);
 
 function corsOrigin(origin: string | undefined): string {
   if (origin && /^http:\/\/localhost:\d+$/.test(origin)) return origin;
@@ -103,7 +105,7 @@ createServer(async (req, res) => {
     const assetId = (result.body as { asset?: { id?: string } })?.asset?.id;
     if (assetId) {
       try {
-        const processed = await processLocalAsset(catalog, store, assetId);
+        const processed = await processLocalAsset(catalog, store, assetId, people);
         if (processed) {
           (result.body as { asset: unknown }).asset = await app.toSignedView(processed);
         }

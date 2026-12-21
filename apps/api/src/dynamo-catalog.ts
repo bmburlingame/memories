@@ -387,6 +387,7 @@ function itemToAsset(item: Record<string, unknown>): Asset {
     enrichStatus: (item.enrichStatus as Asset["enrichStatus"]) ?? "disabled",
     favorite: Boolean(item.favorite),
     scan: (item.scan as Asset["scan"]) ?? null,
+    faces: (item.faces as Asset["faces"]) ?? null,
     searchText: String(item.searchText ?? item.fileName ?? ""),
     perceptualHash: (item.perceptualHash as string | null) ?? null,
     canonicalId: String(item.canonicalId ?? item.id),

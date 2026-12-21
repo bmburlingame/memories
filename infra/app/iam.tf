@@ -220,6 +220,15 @@ data "aws_iam_policy_document" "processing" {
   }
 
   statement {
+    sid = "RekognitionFaces"
+    actions = [
+      "rekognition:IndexFaces",
+      "rekognition:SearchFaces",
+    ]
+    resources = [aws_rekognition_collection.faces.arn]
+  }
+
+  statement {
     sid       = "PassMediaConvertRole"
     actions   = ["iam:PassRole"]
     resources = [aws_iam_role.mediaconvert.arn]

@@ -15,6 +15,7 @@ export const TimelineGlyph = () => (
   </Glyph>
 );
 export const AlbumsGlyph = () => <Glyph><rect x="1.5" y="2.5" width="17" height="15" rx="3" /><rect x="5.5" y="6.5" width="9" height="7" rx="1.5" /></Glyph>;
+export const PeopleGlyph = () => <Glyph><circle cx="7.5" cy="6.5" r="3" /><path d="M1.8 16.5a5.7 4.8 0 0 1 11.4 0M13 3.8a3 3 0 0 1 0 5.4M15.2 12.2a5 4.8 0 0 1 3 4.3" /></Glyph>;
 export const SearchGlyph = () => <Glyph><circle cx="8.5" cy="8.5" r="5.5" /><path d="m13 13 4.5 4.5" /></Glyph>;
 export const HeartGlyph = ({ filled = false }: { filled?: boolean }) => (
   <Glyph>
