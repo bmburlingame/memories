@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { VaultApp } from "../apps/api/src/app.ts";
+import { newAsset } from "../apps/api/src/catalog.ts";
+import { attachExactDuplicate } from "../apps/api/src/duplicates.ts";
 import { MemoryCatalog } from "../apps/api/src/memory-catalog.ts";
 import { MemoryObjectStore } from "../apps/api/src/s3.ts";
 
@@ -35,6 +37,16 @@ async function upload(vault: VaultApp, fileName: string) {
   return { started, completed, assetId };
 }
 
+/** Repeats are refused at upload, but two phones sending the same file at once can still store a second copy. */
+async function storeCopy(catalog: MemoryCatalog, fileName: string) {
+  const at = new Date().toISOString();
+  const id = `copy-${fileName}`;
+  return { assetId: id, stored: await attachExactDuplicate(catalog, newAsset({
+    id, type: "photo", originalKey: `originals/2026/12/${id}`, sha256: hash, capturedAt: at, uploadedAt: at,
+    byteSize: 1200, fileName, contentType: "image/heic", ext: "heic",
+  })) };
+}
+
 describe("duplicate detection", () => {
   it("reports a hash as new, then as a duplicate after complete", async () => {
     const { vault } = app();
@@ -58,12 +70,11 @@ describe("duplicate detection", () => {
     expect(again.body).toMatchObject({ exists: true });
   });
 
-  it("stores a second upload of the same hash and hides it from the timeline", async () => {
+  it("keeps a second copy of the same hash and hides it from the timeline", async () => {
     const { vault, catalog } = app();
     const first = await upload(vault, "IMG_1.HEIC");
-    const second = await upload(vault, "IMG_1-copy.HEIC");
-    expect(second.completed.status).toBe(200);
-    expect((second.completed.body as { duplicate?: boolean }).duplicate).toBe(true);
+    const second = await storeCopy(catalog, "IMG_1-copy.HEIC");
+    expect(second.stored.duplicateOf).toBe(first.assetId);
 
     const canonical = await catalog.getAsset(first.assetId);
     const duplicate = await catalog.getAsset(second.assetId);
@@ -102,7 +113,7 @@ describe("duplicate detection", () => {
   it("puts a restored copy back into its group", async () => {
     const { vault, catalog } = app();
     const main = await upload(vault, "IMG_1.HEIC");
-    const copy = await upload(vault, "IMG_1-copy.HEIC");
+    const copy = await storeCopy(catalog, "IMG_1-copy.HEIC");
     await post(vault, copy.assetId, "delete");
     expect((await catalog.getAsset(main.assetId))?.hasDuplicates).toBe(false);
 
@@ -114,7 +125,7 @@ describe("duplicate detection", () => {
   it("shows a restored copy on the timeline when its main photo is still in Trash", async () => {
     const { vault, catalog } = app();
     const main = await upload(vault, "IMG_1.HEIC");
-    const copy = await upload(vault, "IMG_1-copy.HEIC");
+    const copy = await storeCopy(catalog, "IMG_1-copy.HEIC");
     await post(vault, copy.assetId, "delete");
     await post(vault, main.assetId, "delete");
 
@@ -129,8 +140,8 @@ describe("duplicate detection", () => {
   it("makes a restored main photo lead the group again after a copy was promoted", async () => {
     const { vault, catalog } = app();
     const main = await upload(vault, "IMG_1.HEIC");
-    const second = await upload(vault, "IMG_2.HEIC");
-    const third = await upload(vault, "IMG_3.HEIC");
+    const second = await storeCopy(catalog, "IMG_2.HEIC");
+    const third = await storeCopy(catalog, "IMG_3.HEIC");
     await post(vault, main.assetId, "delete");
     const copies = await Promise.all([second, third].map((item) => catalog.getAsset(item.assetId)));
     expect(copies.filter((item) => item?.duplicateOf === null)).toHaveLength(1);

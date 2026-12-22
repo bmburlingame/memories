@@ -44,6 +44,12 @@ export interface Person {
   name: string;
 }
 
+/** A file this phone has already uploaded. */
+export interface DeviceUpload {
+  fileName: string;
+  takenAt: number | null;
+}
+
 export interface AssetView {
   id: string;
   type: AssetType;

@@ -14,6 +14,7 @@ import {
   RefreshControl,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -23,6 +24,7 @@ import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-
 import { api, setUnauthorizedHandler } from "./src/api";
 import { getToken, signIn, signOut } from "./src/auth";
 import { saveAssetToDevice, shareAsset } from "./src/device-files";
+import { getDeviceId, loadHideUploaded, saveHideUploaded } from "./src/device-uploads";
 import { hapticDelete, hapticSelect } from "./src/haptics";
 import {
   loadDeviceLibrary,
@@ -34,6 +36,7 @@ import { FaceCrop, groupPeople, NameSheet, type NameTarget } from "./src/people"
 import { colors } from "./src/theme";
 import { mediaUrl, tilePlaceholderLabel, type AssetFace, type AssetView, type Folder, type Person } from "./src/types";
 import { uploadLocalFile, type UploadItem, type UploadState } from "./src/upload";
+import { uploadedMatcher } from "./src/uploaded-files";
 import { hasResolvedVideoThumbnail, peekVideoThumbnail, resolveVideoThumbnail } from "./src/video-thumb";
 
 type Tab = "timeline" | "albums" | "upload" | "search" | "people" | "favorites";
@@ -177,26 +180,6 @@ async function loadFavoriteAssets() {
     cursor = page.cursor;
   } while (cursor);
   return items.filter((item) => Boolean(item.favorite));
-}
-
-async function loadVaultFileNames() {
-  const names = new Set<string>();
-  let cursor: string | null = null;
-  do {
-    const params = new URLSearchParams({ sort: "uploaded", order: "desc" });
-    if (cursor) params.set("cursor", cursor);
-    const page = await api.listAssets(params);
-    for (const item of page.items) {
-      if (item.fileName) names.add(item.fileName.toLowerCase());
-    }
-    cursor = page.cursor;
-  } while (cursor);
-  return names;
-}
-
-function deviceAssetInVault(asset: DeviceAsset, vaultNames: Set<string>) {
-  const name = asset.filename?.trim().toLowerCase();
-  return Boolean(name && vaultNames.has(name));
 }
 
 function confirmDelete(count: number, noun: string, onConfirm: () => void) {
@@ -1760,6 +1743,7 @@ const UploadTile = memo(function UploadTile({
   selected,
   size,
   onPress,
+  uploaded,
   uploadState,
   uploadPercent = 0,
 }: {
@@ -1767,6 +1751,7 @@ const UploadTile = memo(function UploadTile({
   selected: boolean;
   size: number;
   onPress: (id: string) => void;
+  uploaded: boolean;
   uploadState?: UploadState;
   uploadPercent?: number;
 }) {
@@ -1774,12 +1759,14 @@ const UploadTile = memo(function UploadTile({
     <Pressable
       style={[styles.gridTile, { width: size, height: size }, selected && styles.gridTileSelected]}
       onPress={() => onPress(item.id)}
+      disabled={uploaded}
       accessibilityRole="button"
-      accessibilityState={{ selected }}
-      accessibilityLabel={item.filename || "Photo"}
+      accessibilityState={{ selected, disabled: uploaded }}
+      accessibilityLabel={`${item.filename || "Photo"}${uploaded ? ", already uploaded" : ""}`}
     >
       {/* The system photo library supplies a tile-sized still, for videos too. */}
       <ExpoImage source={item.uri} recyclingKey={item.id} style={styles.tileImage} contentFit="cover" cachePolicy="memory-disk" />
+      {uploaded ? <View style={styles.tileUploadedShade} /> : null}
       {uploadState === "waiting" || uploadState === "uploading" ? (
         <View style={styles.tileUploadOverlay} accessibilityLabel="Uploading">
           <ActivityIndicator color={colors.white} size="small" />
@@ -1788,8 +1775,8 @@ const UploadTile = memo(function UploadTile({
           </View>
         </View>
       ) : null}
-      {uploadState === "saved" || uploadState === "duplicate" ? (
-        <View style={styles.tileDoneMark} accessibilityLabel={uploadState === "duplicate" ? "Already in library" : "Uploaded"}>
+      {uploaded || uploadState === "saved" || uploadState === "duplicate" ? (
+        <View style={styles.tileDoneMark} accessibilityLabel={uploadState === "saved" ? "Uploaded" : "Already uploaded"}>
           <Text style={styles.tileDoneLabel}>✓</Text>
         </View>
       ) : null}
@@ -1798,9 +1785,11 @@ const UploadTile = memo(function UploadTile({
           <Text style={styles.tileFailLabel}>!</Text>
         </View>
       ) : null}
-      <View style={[styles.selectDot, selected && styles.selectDotOn]}>
-        {selected ? <Text style={styles.selectDotLabel}>✓</Text> : null}
-      </View>
+      {uploaded ? null : (
+        <View style={[styles.selectDot, selected && styles.selectDotOn]}>
+          {selected ? <Text style={styles.selectDotLabel}>✓</Text> : null}
+        </View>
+      )}
       {item.mediaType === "video" ? <Text style={styles.badge}>{durationLabel(item.duration)}</Text> : null}
     </Pressable>
   );
@@ -1818,8 +1807,10 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
   const [uploadPhase, setUploadPhase] = useState<"idle" | "uploading" | "done" | "failed">("idle");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const loadingRef = useRef(false);
-  const vaultNamesRef = useRef<Set<string>>(new Set());
-  const uploadedIdsRef = useRef<Set<string>>(new Set());
+  const [uploadedIds, setUploadedIds] = useState<Set<string>>(new Set());
+  const [hideUploaded, setHideUploaded] = useState(true);
+  const isUploadedRef = useRef<ReturnType<typeof uploadedMatcher>>(() => false);
+  const justUploadedRef = useRef<Set<string>>(new Set());
   const loadedRef = useRef<{ total: number; newestId?: string } | null>(null);
   const tileSize = listWidth > 0 ? (listWidth - UPLOAD_GAP * (UPLOAD_COLUMNS - 1)) / UPLOAD_COLUMNS : 0;
   const tileOuter = tileSize > 0 ? tileSize + UPLOAD_GAP : 0;
@@ -1856,17 +1847,20 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
     }
     return { saved, duplicate, failed };
   }, [batchIds, uploadById]);
+  const batchItemsInTrash = batchIds.some((id) => uploadById.get(id)?.error?.includes("Trash"));
   const statusLabel = uploadPhase === "uploading"
     ? "Uploading"
     : uploadPhase === "failed"
       ? (batchCounts.saved || batchCounts.duplicate ? "Some uploads failed" : "Upload failed")
       : batchCounts.duplicate && !batchCounts.saved
-        ? "Already in library"
-        : "Uploaded";
+        ? (batchItemsInTrash ? "Already in Trash" : "Already uploaded")
+        : batchCounts.duplicate
+          ? `Uploaded ${batchCounts.saved}, skipped ${batchCounts.duplicate} already uploaded`
+          : "Uploaded";
   const selectionTitle = selected.size ? `${selected.size} selected` : "Choose what to add";
   const libraryLabel = libraryTotal === null
     ? "Loading your library"
-    : `${libraryTotal.toLocaleString()} ${libraryTotal === 1 ? "item" : "items"} in your phone library`;
+    : `${libraryTotal.toLocaleString()} ${libraryTotal === 1 ? "item" : "items"} on this phone${uploadedIds.size ? ` · ${uploadedIds.size.toLocaleString()} already uploaded` : ""}`;
   const uploadLabel = uploading
     ? "Uploading"
     : selected.size === 0
@@ -1892,8 +1886,15 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
         return;
       }
       setNotice("Photos and videos on this phone, including items saved from Google Photos.");
-      vaultNamesRef.current = await loadVaultFileNames().catch(() => vaultNamesRef.current);
+      try {
+        const [mine, library] = await Promise.all([getDeviceId().then(api.deviceUploads), loadAllLiveAssets()]);
+        isUploadedRef.current = uploadedMatcher(mine.uploads, library);
+      } catch {
+        // Keep the last list. The vault still refuses repeats when they are sent.
+        setNotice("Could not check which items are already uploaded. Repeats will be skipped.");
+      }
       let next: DeviceAsset[] = [];
+      const uploaded = new Set<string>();
       let after: string | undefined;
       let newestId: string | undefined;
       let hasNext = true;
@@ -1901,17 +1902,20 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
       while (hasNext) {
         const page = await loadDeviceLibrary(after, after ? 500 : 90);
         newestId ??= page.assets[0]?.id;
-        next = [...next, ...page.assets.filter((asset) => !deviceAssetInVault(asset, vaultNamesRef.current))];
+        next = [...next, ...page.assets];
+        for (const asset of page.assets) if (isUploadedRef.current(asset)) uploaded.add(asset.id);
         total = page.totalCount;
         hasNext = page.hasNextPage && page.assets.length > 0;
         after = page.endCursor;
         if (firstLoad) {
           setAssets(next);
+          setUploadedIds(new Set(uploaded));
           setLibraryTotal(total);
         }
       }
-      const available = new Set(next.map((asset) => asset.id));
+      const available = new Set(next.filter((asset) => !uploaded.has(asset.id)).map((asset) => asset.id));
       setAssets(next);
+      setUploadedIds(uploaded);
       setLibraryTotal(total);
       setSelected((current) => new Set([...current].filter((id) => available.has(id))));
       loadedRef.current = { total, newestId };
@@ -1940,10 +1944,10 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
       .catch(() => undefined);
   }, [active, reload]);
 
-  const dropUploaded = useCallback(() => {
-    const uploaded = uploadedIdsRef.current;
-    uploadedIdsRef.current = new Set();
-    if (uploaded.size) setAssets((current) => current.filter((asset) => !uploaded.has(asset.id)));
+  const markUploaded = useCallback(() => {
+    const uploaded = justUploadedRef.current;
+    justUploadedRef.current = new Set();
+    if (uploaded.size) setUploadedIds((current) => new Set([...current, ...uploaded]));
   }, []);
 
   useEffect(() => {
@@ -1951,10 +1955,10 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
     const timer = setTimeout(() => {
       setUploadPhase("idle");
       setBatchIds([]);
-      dropUploaded();
+      markUploaded();
     }, 1800);
     return () => clearTimeout(timer);
-  }, [dropUploaded, uploadPhase]);
+  }, [markUploaded, uploadPhase]);
 
   const toggle = useCallback((id: string) => {
     hapticSelect();
@@ -1966,16 +1970,30 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
     });
   }, []);
 
+  useEffect(() => {
+    loadHideUploaded().then(setHideUploaded);
+  }, []);
+
+  function changeHideUploaded(hide: boolean) {
+    setHideUploaded(hide);
+    saveHideUploaded(hide);
+  }
+
+  const visible = useMemo(
+    () => (hideUploaded ? assets.filter((asset) => !uploadedIds.has(asset.id)) : assets),
+    [assets, hideUploaded, uploadedIds],
+  );
+
   const gridItems = useMemo<UploadGridItem[]>(() => {
-    if (!assets.length) return assets;
-    const remainder = assets.length % UPLOAD_COLUMNS;
-    if (!remainder) return assets;
-    const padded: UploadGridItem[] = [...assets];
+    if (!visible.length) return visible;
+    const remainder = visible.length % UPLOAD_COLUMNS;
+    if (!remainder) return visible;
+    const padded: UploadGridItem[] = [...visible];
     for (let index = 0; index < UPLOAD_COLUMNS - remainder; index += 1) {
-      padded.push({ id: `empty-${assets.length + index}`, empty: true });
+      padded.push({ id: `empty-${visible.length + index}`, empty: true });
     }
     return padded;
-  }, [assets]);
+  }, [visible]);
 
   const renderItem = useCallback(({ item }: { item: UploadGridItem }) => {
     if (isEmptyUploadTile(item)) {
@@ -1988,11 +2006,12 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
         selected={selected.has(item.id)}
         size={tileSize}
         onPress={toggle}
+        uploaded={uploadedIds.has(item.id)}
         uploadState={queued?.state}
         uploadPercent={queued?.percent}
       />
     );
-  }, [selected, tileSize, toggle, uploadById]);
+  }, [selected, tileSize, toggle, uploadById, uploadedIds]);
 
   // With numColumns, FlatList passes a row index here, not an item index.
   const getItemLayout = useCallback((_: ArrayLike<UploadGridItem> | null | undefined, row: number) => ({
@@ -2005,7 +2024,7 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
     if (uploadPhase === "uploading") return;
     setUploadPhase("idle");
     setBatchIds([]);
-    dropUploaded();
+    markUploaded();
   }
 
   function clearSelection() {
@@ -2016,12 +2035,11 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
 
   async function uploadSelected() {
     if (uploading || !selected.size) return;
-    const chosen = assets.filter((asset) => selected.has(asset.id));
+    const chosen = assets.filter((asset) => selected.has(asset.id) && !uploadedIds.has(asset.id));
     const ids = chosen.map((asset) => asset.id);
     setBatchIds(ids);
     setUploadPhase("uploading");
     let failedCount = 0;
-    const uploadedNames: string[] = [];
     try {
       for (const asset of chosen) {
         try {
@@ -2032,6 +2050,8 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
             uri: local.uri,
             type: local.contentType,
             size: 0,
+            libraryName: asset.filename,
+            takenAt: asset.creationTime,
             state: "waiting",
             percent: 0,
           };
@@ -2040,10 +2060,7 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
             setQueue((current) => [updated, ...current.filter((entry) => entry.id !== updated.id)]);
           });
           if (result.state === "failed") failedCount += 1;
-          else {
-            uploadedNames.push(local.fileName.toLowerCase());
-            uploadedIdsRef.current.add(asset.id);
-          }
+          else justUploadedRef.current.add(asset.id);
         } catch (err) {
           failedCount += 1;
           const failed: UploadItem = {
@@ -2059,7 +2076,6 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
           setQueue((current) => [failed, ...current.filter((entry) => entry.id !== failed.id)]);
         }
       }
-      for (const name of uploadedNames) vaultNamesRef.current.add(name);
       setSelected(new Set());
       setUploadPhase(failedCount ? "failed" : "done");
     } catch (err) {
@@ -2103,6 +2119,19 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
           </Pressable>
         </View>
       </View>
+      {allowed ? (
+        <View style={styles.hideUploadedRow}>
+          <Text style={styles.hideUploadedLabel}>Hide already uploaded</Text>
+          <Switch
+            value={hideUploaded}
+            style={styles.hideUploadedSwitch}
+            onValueChange={changeHideUploaded}
+            trackColor={{ false: colors.placeholder, true: colors.navy }}
+            ios_backgroundColor={colors.placeholder}
+            accessibilityLabel="Hide already uploaded"
+          />
+        </View>
+      ) : null}
       {uploadPhase !== "idle" ? (
         <Pressable
           style={styles.uploadStatus}
@@ -2160,7 +2189,7 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
             maxToRenderPerBatch={10}
             windowSize={15}
             getItemLayout={getItemLayout}
-            ListEmptyComponent={<Text style={styles.emptyCopy}>Every photo and video on this phone is already in your vault.</Text>}
+            ListEmptyComponent={<Text style={styles.emptyCopy}>{assets.length ? "Everything on this phone is already uploaded. Turn off “Hide already uploaded” to see it." : "No photos or videos on this phone."}</Text>}
             renderItem={renderItem}
           />
         )}
@@ -2680,6 +2709,10 @@ const styles = StyleSheet.create({
   chips: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginVertical: 12 },
   uploadSubtitle: { color: colors.navySoft, marginTop: 8, fontSize: 15, lineHeight: 21 },
   uploadStatusRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginTop: 18, marginBottom: 14, gap: 12 },
+  hideUploadedRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", minHeight: 44, marginBottom: 12 },
+  hideUploadedSwitch: { alignSelf: "center" },
+  hideUploadedLabel: { color: colors.navy, fontSize: 16, fontWeight: "600" },
+  tileUploadedShade: { ...StyleSheet.absoluteFill, backgroundColor: "rgba(255,255,255,0.55)" },
   uploadStatusCopy: { flex: 1, gap: 2 },
   uploadPendingCount: { color: colors.navy, fontWeight: "800", fontSize: 16 },
   uploadSelectedCount: { color: colors.navySoft, fontSize: 13 },

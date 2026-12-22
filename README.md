@@ -14,7 +14,8 @@ The web app stays at https://dbiyqheqrj3oo.cloudfront.net. The mobile app talks 
 - Delete moves items to Trash. On the web app, Trash can also delete them forever; the locked backup copy is kept
 - Processing placeholders on the timeline until a thumbnail exists
 - Uploads are scanned for labels, objects, and text. Local review uses a labeled development scan; deployed processing uses Amazon Rekognition
-- Exact and near-duplicate uploads are stored, linked to a canonical image, and hidden from the timeline
+- A file that is already in the vault, including Trash, is refused before it is sent. Near-duplicates are stored, linked to a canonical image, and hidden from the timeline
+- The vault remembers which files each phone uploaded (name and time taken), so the Upload page can hide or mark them
 - Themes, sharing, and multi-user chooser UI are out of scope. Assets start as `folderId=UNFILED` until added to an album
 
 ## Mobile app

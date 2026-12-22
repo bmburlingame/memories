@@ -86,6 +86,7 @@ resource "aws_apigatewayv2_route" "authed" {
     "POST /api/assets/{id}/folder",
     "GET /api/folders",
     "POST /api/folders",
+    "GET /api/devices/{id}/uploads",
     "GET /api/people",
     "POST /api/people/{id}",
     "POST /api/faces/{id}/person",

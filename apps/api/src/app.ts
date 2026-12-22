@@ -18,6 +18,7 @@ import {
 import type { Catalog } from "./catalog.js";
 import { newAsset } from "./catalog.js";
 import { cookieHeaders, clearCookieHeaders, signMediaCookies, type SignedCookieSet } from "./cookies.js";
+import { DeviceUploads, isDeviceId, parseDeviceFile, type DeviceFile } from "./device-uploads.js";
 import { attachExactDuplicate, promoteDuplicateIfNeeded, rejoinDuplicateGroup } from "./duplicates.js";
 import { partCount, type CompletedPart, type ObjectStore } from "./s3.js";
 
@@ -63,6 +64,7 @@ export class VaultApp {
     private readonly people = new PeopleStore(new MemoryRows()),
     /** Erases face signatures held by the recognition service. */
     private readonly eraseFaces: (faceIds: string[]) => Promise<void> = async () => undefined,
+    private readonly deviceUploads = new DeviceUploads(new MemoryRows()),
   ) {}
 
   async handle(req: HttpRequest): Promise<HttpResponse> {
@@ -101,6 +103,8 @@ export class VaultApp {
     if (req.method === "POST" && favorite) return this.setFavorite(favorite[1], req.body);
     const folderMove = path.match(/\/assets\/([^/]+)\/folder$/);
     if (req.method === "POST" && folderMove) return this.setFolder(folderMove[1], req.body);
+    const device = path.match(/\/devices\/([^/]+)\/uploads$/);
+    if (req.method === "GET" && device) return this.listDeviceUploads(device[1]);
     if (req.method === "GET" && path.endsWith("/people")) return { status: 200, body: { people: await this.people.listPeople() } };
     const person = path.match(/\/people\/([^/]+)$/);
     if (req.method === "POST" && person) return this.namePerson(person[1], req.body);
@@ -131,6 +135,7 @@ export class VaultApp {
       fileName?: string;
       contentType?: string;
       byteSize?: number;
+      device?: unknown;
     };
     const sha256 = String(input.sha256 ?? "").toLowerCase();
     if (!/^[a-f0-9]{64}$/.test(sha256)) return { status: 400, body: { error: "sha256 required" } };
@@ -138,6 +143,9 @@ export class VaultApp {
     const contentType = String(input.contentType ?? "application/octet-stream");
     const byteSize = Number(input.byteSize ?? 0);
     if (!byteSize || byteSize < 1) return { status: 400, body: { error: "byteSize required" } };
+    const device = parseDeviceFile(input.device);
+    const repeat = await this.refuseRepeat(sha256, device);
+    if (repeat) return repeat;
 
     const uploadedAt = new Date();
     const assetId = randomUUID();
@@ -166,6 +174,7 @@ export class VaultApp {
       ext,
       type,
       uploadId,
+      device,
       uploadedAt: uploadedAt.toISOString(),
       ttl: Math.floor(Date.now() / 1000) + 7 * 24 * 3600,
     });
@@ -174,6 +183,22 @@ export class VaultApp {
       status: 200,
       body: { uploadId: sessionId, assetId, originalKey: key, partSize: 8 * 1024 * 1024, parts },
     };
+  }
+
+  /** Turns away a file the vault already holds, before any of it is sent. */
+  private async refuseRepeat(sha256: string, device: DeviceFile | null): Promise<HttpResponse | null> {
+    const known = await this.catalog.getHash(sha256);
+    const existing = known ? await this.catalog.getAsset(known.assetId) : null;
+    if (!existing) return null;
+    if (device) await this.deviceUploads.record(device, existing.id);
+    const inTrash = Boolean(existing.deletedAt);
+    const error = inTrash ? "Already in Trash. Restore it from Trash on the web app." : "Already in your vault.";
+    return { status: 409, body: { error, duplicate: true, inTrash, assetId: existing.id } };
+  }
+
+  private async listDeviceUploads(id: string): Promise<HttpResponse> {
+    if (!isDeviceId(id)) return { status: 400, body: { error: "invalid device" } };
+    return { status: 200, body: { uploads: await this.deviceUploads.list(id) } };
   }
 
   private async completeUpload(sessionId: string, body: unknown): Promise<HttpResponse> {
@@ -204,6 +229,7 @@ export class VaultApp {
       ext: String(session.ext),
     });
     const stored = await attachExactDuplicate(this.catalog, asset);
+    if (session.device) await this.deviceUploads.record(session.device as DeviceFile, stored.id);
     await this.catalog.deleteUpload(sessionId);
     return { status: 200, body: { asset: this.toView(stored), duplicate: Boolean(stored.duplicateOf) } };
   }
@@ -317,6 +343,8 @@ export class VaultApp {
       await this.eraseFaces(faceIds);
       await this.people.forgetFaces(faceIds);
     }
+    // Deleted for good means the phone may upload it again.
+    await this.deviceUploads.forgetAsset(asset.id);
     await this.catalog.purge(asset);
     return { status: 200, body: { ok: true } };
   }

@@ -2,6 +2,7 @@ import * as Crypto from "expo-crypto";
 import { File } from "expo-file-system";
 import { api } from "./api";
 import { PART_SIZE_BYTES } from "./config";
+import { getDeviceId } from "./device-uploads";
 
 export type UploadState = "waiting" | "uploading" | "saved" | "duplicate" | "failed";
 
@@ -13,6 +14,9 @@ export interface UploadItem {
   size: number;
   state: UploadState;
   percent: number;
+  /** Name and time as the phone's library lists them, used to recognize this file later. */
+  libraryName?: string;
+  takenAt?: number;
   error?: string;
 }
 
@@ -29,11 +33,13 @@ export async function uploadLocalFile(item: UploadItem, onChange: (item: UploadI
     const size = bytes.byteLength;
     next.size = size;
     const sha256 = hex(await Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA256, bytes));
+    const deviceId = await getDeviceId().catch(() => null);
     const started = await api.startUpload({
       sha256,
       fileName: item.name,
       contentType: item.type || "application/octet-stream",
       byteSize: size,
+      device: deviceId ? { id: deviceId, fileName: item.libraryName || item.name, takenAt: item.takenAt ?? 0 } : undefined,
     });
 
     const completed: { partNumber: number; etag: string }[] = [];

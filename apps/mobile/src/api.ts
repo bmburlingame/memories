@@ -1,4 +1,4 @@
-import type { AssetView, Folder, Person, TimelinePage } from "./types";
+import type { AssetView, DeviceUpload, Folder, Person, TimelinePage } from "./types";
 import { config } from "./config";
 import { getToken, refreshSession } from "./auth";
 
@@ -34,7 +34,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ sha256 }),
     }),
-  startUpload: (payload: { sha256: string; fileName: string; contentType: string; byteSize: number }) =>
+  startUpload: (payload: { sha256: string; fileName: string; contentType: string; byteSize: number; device?: { id: string; fileName: string; takenAt: number } }) =>
     request<{ uploadId: string; assetId: string; partSize: number; parts: { partNumber: number; url: string }[] }>("/uploads", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -44,6 +44,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ parts }),
     }),
+  deviceUploads: (id: string) => request<{ uploads: DeviceUpload[] }>(`/devices/${id}/uploads`),
   listAssets: (params: URLSearchParams) => request<TimelinePage>(`/assets?${params.toString()}`),
   getAsset: (id: string) => request<{ asset: AssetView }>(`/assets/${id}`),
   deleteAsset: (id: string) => request<{ asset: AssetView }>(`/assets/${id}/delete`, { method: "POST", body: "{}" }),
