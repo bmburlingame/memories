@@ -387,15 +387,6 @@ function GearIcon() {
   );
 }
 
-function RefreshGlyph() {
-  return (
-    <View style={styles.refreshIcon}>
-      <View style={styles.refreshArc} />
-      <View style={styles.refreshHead} />
-    </View>
-  );
-}
-
 function UploadGlyph() {
   return (
     <View style={styles.uploadGlyph}>
@@ -1798,11 +1789,11 @@ const UploadTile = memo(function UploadTile({
 function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: UploadItem[]; setQueue: (update: UploadItem[] | ((current: UploadItem[]) => UploadItem[])) => void }) {
   const [allowed, setAllowed] = useState(false);
   const [assets, setAssets] = useState<DeviceAsset[]>([]);
-  const [libraryTotal, setLibraryTotal] = useState<number | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [listWidth, setListWidth] = useState(0);
-  const [notice, setNotice] = useState("Photos and videos on this phone, including items saved from Google Photos.");
+  const [notice, setNotice] = useState("");
   const [batchIds, setBatchIds] = useState<string[]>([]);
   const [uploadPhase, setUploadPhase] = useState<"idle" | "uploading" | "done" | "failed">("idle");
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1857,10 +1848,6 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
         : batchCounts.duplicate
           ? `Uploaded ${batchCounts.saved}, skipped ${batchCounts.duplicate} already uploaded`
           : "Uploaded";
-  const selectionTitle = selected.size ? `${selected.size} selected` : "Choose what to add";
-  const libraryLabel = libraryTotal === null
-    ? "Loading your library"
-    : `${libraryTotal.toLocaleString()} ${libraryTotal === 1 ? "item" : "items"} on this phone${uploadedIds.size ? ` · ${uploadedIds.size.toLocaleString()} already uploaded` : ""}`;
   const uploadLabel = uploading
     ? "Uploading"
     : selected.size === 0
@@ -1885,7 +1872,7 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
         setNotice("Photo library access is off. Enable it in Settings to upload from this phone.");
         return;
       }
-      setNotice("Photos and videos on this phone, including items saved from Google Photos.");
+      setNotice("");
       try {
         const [mine, library] = await Promise.all([getDeviceId().then(api.deviceUploads), loadAllLiveAssets()]);
         isUploadedRef.current = uploadedMatcher(mine.uploads, library);
@@ -1910,13 +1897,11 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
         if (firstLoad) {
           setAssets(next);
           setUploadedIds(new Set(uploaded));
-          setLibraryTotal(total);
         }
       }
       const available = new Set(next.filter((asset) => !uploaded.has(asset.id)).map((asset) => asset.id));
       setAssets(next);
       setUploadedIds(uploaded);
-      setLibraryTotal(total);
       setSelected((current) => new Set([...current].filter((id) => available.has(id))));
       loadedRef.current = { total, newestId };
     } finally {
@@ -1926,7 +1911,7 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
   }, []);
 
   const reload = useCallback(() => {
-    refresh().catch((err) => setNotice(err instanceof Error ? err.message : "Could not read the photo library"));
+    return refresh().catch((err) => setNotice(err instanceof Error ? err.message : "Could not read the photo library"));
   }, [refresh]);
 
   // Coming back to this tab only reloads when the phone's library has changed.
@@ -2088,37 +2073,23 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
     <View style={[styles.pageFlex, styles.uploadPage]}>
       <View style={styles.headerRow}>
         <Text style={styles.homeTitle}>Upload</Text>
-        <Pressable
-          style={styles.iconButton}
-          onPress={() => setSettingsOpen(true)}
-          accessibilityRole="button"
-          accessibilityLabel="Settings"
-        >
-          <GearIcon />
-        </Pressable>
-      </View>
-      <Text style={styles.uploadSubtitle}>{notice}</Text>
-      <View style={styles.uploadStatusRow}>
-        <View style={styles.uploadStatusCopy}>
-          <Text style={styles.uploadPendingCount}>{allowed || loading ? selectionTitle : "Photo access needed"}</Text>
-          {allowed || loading ? <Text style={styles.uploadSelectedCount}>{libraryLabel}</Text> : null}
-        </View>
-        <View style={styles.uploadStatusActions}>
+        <View style={styles.uploadHeaderActions}>
           {selected.size > 0 && !uploading ? (
-            <Pressable onPress={clearSelection} accessibilityRole="button" accessibilityLabel="Clear selection">
+            <Pressable onPress={clearSelection} hitSlop={10} accessibilityRole="button" accessibilityLabel="Clear selection">
               <Text style={styles.clearSelectionLabel}>Clear</Text>
             </Pressable>
           ) : null}
           <Pressable
             style={styles.iconButton}
-            onPress={reload}
+            onPress={() => setSettingsOpen(true)}
             accessibilityRole="button"
-            accessibilityLabel={allowed ? "Refresh library" : "Allow photo access"}
+            accessibilityLabel="Settings"
           >
-            <RefreshGlyph />
+            <GearIcon />
           </Pressable>
         </View>
       </View>
+      {notice ? <Text style={styles.uploadSubtitle}>{notice}</Text> : null}
       {allowed ? (
         <View style={styles.hideUploadedRow}>
           <Text style={styles.hideUploadedLabel}>Hide already uploaded</Text>
@@ -2189,6 +2160,10 @@ function UploadScreen({ active, queue, setQueue }: { active: boolean; queue: Upl
             maxToRenderPerBatch={10}
             windowSize={15}
             getItemLayout={getItemLayout}
+            refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => {
+              setRefreshing(true);
+              reload().finally(() => setRefreshing(false));
+            }} />}
             ListEmptyComponent={<Text style={styles.emptyCopy}>{assets.length ? "Everything on this phone is already uploaded. Turn off “Hide already uploaded” to see it." : "No photos or videos on this phone."}</Text>}
             renderItem={renderItem}
           />
@@ -2625,9 +2600,6 @@ const styles = StyleSheet.create({
   gearIcon: { width: 18, height: 18, alignItems: "center", justifyContent: "center" },
   gearRing: { width: 14, height: 14, borderRadius: 7, borderWidth: 2, borderColor: colors.navy },
   gearHub: { position: "absolute", width: 5, height: 5, borderRadius: 2.5, backgroundColor: colors.navy },
-  refreshIcon: { width: 18, height: 18, alignItems: "center", justifyContent: "center" },
-  refreshArc: { width: 13, height: 13, borderRadius: 7, borderWidth: 2, borderColor: colors.navy, borderTopColor: "transparent" },
-  refreshHead: { position: "absolute", top: 1, right: 2, width: 0, height: 0, borderLeftWidth: 3.5, borderRightWidth: 3.5, borderBottomWidth: 5, borderLeftColor: "transparent", borderRightColor: "transparent", borderBottomColor: colors.navy, transform: [{ rotate: "40deg" }] },
   uploadGlyph: { width: 16, height: 16, alignItems: "center", justifyContent: "center" },
   uploadGlyphStem: { width: 2, height: 8, backgroundColor: colors.white, borderRadius: 1 },
   uploadGlyphHead: { position: "absolute", top: 1, width: 8, height: 8, borderLeftWidth: 2, borderTopWidth: 2, borderColor: colors.white, transform: [{ rotate: "45deg" }] },
@@ -2708,15 +2680,11 @@ const styles = StyleSheet.create({
   row: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   chips: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginVertical: 12 },
   uploadSubtitle: { color: colors.navySoft, marginTop: 8, fontSize: 15, lineHeight: 21 },
-  uploadStatusRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginTop: 18, marginBottom: 14, gap: 12 },
-  hideUploadedRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", minHeight: 44, marginBottom: 12 },
+  hideUploadedRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", minHeight: 44, marginTop: 10, marginBottom: 12 },
   hideUploadedSwitch: { alignSelf: "center" },
   hideUploadedLabel: { color: colors.navy, fontSize: 16, fontWeight: "600" },
   tileUploadedShade: { ...StyleSheet.absoluteFill, backgroundColor: "rgba(255,255,255,0.55)" },
-  uploadStatusCopy: { flex: 1, gap: 2 },
-  uploadPendingCount: { color: colors.navy, fontWeight: "800", fontSize: 16 },
-  uploadSelectedCount: { color: colors.navySoft, fontSize: 13 },
-  uploadStatusActions: { flexDirection: "row", alignItems: "center", gap: 10 },
+  uploadHeaderActions: { flexDirection: "row", alignItems: "center", gap: 10 },
   clearSelectionLabel: { color: colors.navy, fontWeight: "700", fontSize: 15 },
   uploadCta: { marginTop: 12, marginBottom: 8, backgroundColor: colors.navy, borderRadius: 999, minHeight: 54, paddingHorizontal: 18, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 10 },
   uploadCtaDisabled: { opacity: 0.45 },
