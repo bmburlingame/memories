@@ -52,6 +52,8 @@ export interface Catalog {
   listTrash(cursor?: Record<string, unknown>, limit?: number): Promise<ListResult>;
   softDelete(id: string, deletedAt: string): Promise<Asset | null>;
   restore(id: string): Promise<Asset | null>;
+  /** Forgets an asset entirely, and frees its hashes so the same file can be uploaded again. */
+  purge(asset: Asset): Promise<void>;
   setFavorite(id: string, favorite: boolean): Promise<Asset | null>;
   setFolder(id: string, folderId: string): Promise<Asset | null>;
   listFolders(): Promise<Folder[]>;

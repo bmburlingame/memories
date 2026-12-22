@@ -249,6 +249,42 @@ export class DynamoCatalog implements Catalog {
     return updated;
   }
 
+  async purge(asset: Asset): Promise<void> {
+    const own = await this.doc.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        KeyConditionExpression: "pk = :pk",
+        ExpressionAttributeValues: { ":pk": `ASSET#${asset.id}` },
+        ProjectionExpression: "pk, sk",
+        ConsistentRead: true,
+      }),
+    );
+    const member = duplicateMemberItem(asset);
+    // A hash may already point at another copy of the photo; that one keeps it.
+    const hashes: string[] = [];
+    if ((await this.getHash(asset.sha256))?.assetId === asset.id) hashes.push(`HASH#${asset.sha256}`);
+    if (asset.perceptualHash && (await this.getPerceptualHash(asset.perceptualHash))?.assetId === asset.id) {
+      hashes.push(`PHASH#${asset.perceptualHash}`);
+    }
+    const keys = [...(own.Items ?? []), ...(member ? [member] : [])].map(({ pk, sk }) => ({ pk, sk }));
+    if (!keys.length && !hashes.length) return;
+    await this.doc.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          ...keys.map((Key) => ({ Delete: { TableName: this.tableName, Key } })),
+          ...hashes.map((pk) => ({
+            Delete: {
+              TableName: this.tableName,
+              Key: { pk, sk: "ASSET" },
+              ConditionExpression: "assetId = :id",
+              ExpressionAttributeValues: { ":id": asset.id },
+            },
+          })),
+        ],
+      }),
+    );
+  }
+
   async setFavorite(id: string, favorite: boolean): Promise<Asset | null> {
     const asset = await this.getAsset(id);
     if (!asset) return null;

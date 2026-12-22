@@ -1,3 +1,4 @@
+import { DeleteFacesCommand, RekognitionClient } from "@aws-sdk/client-rekognition";
 import type { APIGatewayProxyHandlerV2 } from "aws-lambda";
 import { PeopleStore } from "@photovault/shared";
 import { VaultApp } from "./app.js";
@@ -11,6 +12,12 @@ const LAMBDA_PROXY_LIMIT = 5_500_000;
 
 let cached: VaultApp | null = null;
 let privateKeyPem = "";
+
+async function eraseFaces(faceIds: string[]): Promise<void> {
+  const collection = process.env.FACE_COLLECTION;
+  if (!collection) throw new Error("FACE_COLLECTION is not configured");
+  await new RekognitionClient({}).send(new DeleteFacesCommand({ CollectionId: collection, FaceIds: faceIds }));
+}
 
 async function getApp(): Promise<VaultApp> {
   if (cached) return cached;
@@ -27,7 +34,7 @@ async function getApp(): Promise<VaultApp> {
     cookieDomain: process.env.COOKIE_DOMAIN ?? "",
     keyPairId: process.env.CLOUDFRONT_KEY_PAIR_ID ?? "",
     privateKeyPem,
-  }, new PeopleStore(new DynamoRows(table)));
+  }, new PeopleStore(new DynamoRows(table)), eraseFaces);
   return cached;
 }
 

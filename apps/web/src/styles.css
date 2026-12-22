@@ -109,6 +109,7 @@ span.check-mark { pointer-events: none; }
 .action-bar { z-index: 20; display: flex; padding: 8px 8px calc(10px + env(safe-area-inset-bottom)); }
 .action-bar button { flex: 1; min-height: 50px; border: 0; background: none; font-size: 13px; font-weight: 700; padding: 0 4px; }
 .action-bar .danger { color: var(--danger); }
+.primary.danger-btn { background: var(--danger); }
 
 /* Sheets */
 .sheet-scrim { position: fixed; inset: 0; z-index: 30; background: rgba(16, 24, 40, 0.35); display: grid; align-items: end; padding: 20px; }

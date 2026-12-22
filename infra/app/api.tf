@@ -23,6 +23,7 @@ resource "aws_lambda_function" "api" {
       CLOUDFRONT_KEY_PAIR_ID     = aws_cloudfront_public_key.media.id
       CLOUDFRONT_PRIVATE_KEY_ARN = aws_secretsmanager_secret.cloudfront_signing_key.arn
       COOKIE_DOMAIN              = var.cookie_domain
+      FACE_COLLECTION            = aws_rekognition_collection.faces.collection_id
     }
   }
 
@@ -80,6 +81,7 @@ resource "aws_apigatewayv2_route" "authed" {
     "GET /api/assets/{id}/duplicates",
     "POST /api/assets/{id}/delete",
     "POST /api/assets/{id}/restore",
+    "POST /api/assets/{id}/purge",
     "POST /api/assets/{id}/favorite",
     "POST /api/assets/{id}/folder",
     "GET /api/folders",

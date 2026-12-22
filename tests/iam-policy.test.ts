@@ -12,20 +12,25 @@ describe("IAM and bucket policy", () => {
   const backup = read("infra/backup/main.tf");
   const policyJson = JSON.parse(read("infra/app/policies/originals-bucket-policy.json"));
 
-  it("denies s3:DeleteObject and s3:DeleteObjectVersion on originals except break-glass", () => {
+  it("lets only the API role and break-glass erase original versions", () => {
     expect(originals).toContain("DenyDeleteObjectExceptBreakGlass");
     expect(originals).toContain("s3:DeleteObject");
     expect(originals).toContain("s3:DeleteObjectVersion");
     expect(originals).toContain("local.break_glass_arn");
     expect(read("infra/app/variables.tf")).toContain("photovault-break-glass");
-    expect(policyJson.Statement[0].Action).toEqual(["s3:DeleteObject", "s3:DeleteObjectVersion"]);
+    expect(originals).toContain("values   = [local.break_glass_arn, aws_iam_role.api.arn]");
+    expect(policyJson.Statement[0].Action).toBe("s3:DeleteObject");
+    expect(policyJson.Statement[1].Action).toBe("s3:DeleteObjectVersion");
+    expect(policyJson.Statement[1].Effect).toBe("Deny");
     expect(policyJson.Statement[0].Effect).toBe("Deny");
   });
 
-  it("does not grant delete on originals to the API or processing roles", () => {
+  it("keeps the API away from backups and processing away from originals", () => {
     const apiDoc = iam.split('data "aws_iam_policy_document" "api"')[1].split('resource "aws_iam_role_policy" "api"')[0];
     const processingDoc = iam.split('data "aws_iam_policy_document" "processing"')[1].split('resource "aws_iam_role_policy" "processing"')[0];
-    expect(apiDoc).not.toMatch(/s3:DeleteObject/);
+    expect(apiDoc).not.toMatch(/"s3:DeleteObject"/);
+    expect(apiDoc).not.toContain("backup_bucket");
+    expect(apiDoc).not.toContain("BypassGovernance");
     expect(processingDoc).toContain("DerivedReadWriteDelete");
     const originalsRead = processingDoc.split("OriginalsRead")[1].split("DerivedReadWriteDelete")[0];
     expect(originalsRead).not.toMatch(/s3:DeleteObject/);

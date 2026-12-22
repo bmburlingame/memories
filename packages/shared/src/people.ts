@@ -189,6 +189,17 @@ export class PeopleStore {
     return target;
   }
 
+  /** Drops faces whose photo is gone, and anyone who no longer appears in any photo. */
+  async forgetFaces(faceIds: string[]): Promise<void> {
+    for (const id of faceIds) {
+      const face = await this.getFace(id);
+      if (!face) continue;
+      await this.rows.delete(`PERSON#${face.personId}`, `FACE#${id}`);
+      if (!(await this.facesOf(face.personId)).length) await this.deletePerson(face.personId);
+      await this.rows.delete(`FACE#${id}`, "META");
+    }
+  }
+
   /** Search text for an asset, including the names of everyone in it. */
   async searchText(asset: Pick<Asset, "scan" | "fileName">, faces: AssetFace[] | null): Promise<string> {
     if (!faces?.length) return scanSearchText(asset.scan, asset.fileName);

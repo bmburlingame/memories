@@ -5,11 +5,26 @@
       "Sid": "DenyDeleteObjectExceptBreakGlass",
       "Effect": "Deny",
       "Principal": "*",
-      "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+      "Action": "s3:DeleteObject",
       "Resource": "arn:aws:s3:::ORIGINALS_BUCKET/*",
       "Condition": {
         "ArnNotEquals": {
           "aws:PrincipalArn": "arn:aws:iam::ACCOUNT:role/photovault-break-glass"
+        }
+      }
+    },
+    {
+      "Sid": "DenyDeleteVersionExceptApiAndBreakGlass",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:DeleteObjectVersion",
+      "Resource": "arn:aws:s3:::ORIGINALS_BUCKET/*",
+      "Condition": {
+        "ArnNotEquals": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::ACCOUNT:role/photovault-break-glass",
+            "arn:aws:iam::ACCOUNT:role/photovault-api"
+          ]
         }
       }
     }

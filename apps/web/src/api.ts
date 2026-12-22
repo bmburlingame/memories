@@ -60,6 +60,7 @@ export const api = {
   getAsset: (id: string) => request<{ asset: AssetView }>(`/assets/${id}`),
   deleteAsset: (id: string) => request<{ asset: AssetView }>(`/assets/${id}/delete`, { method: "POST", body: "{}" }),
   restoreAsset: (id: string) => request<{ asset: AssetView }>(`/assets/${id}/restore`, { method: "POST", body: "{}" }),
+  purgeAsset: (id: string) => request<{ ok: boolean }>(`/assets/${id}/purge`, { method: "POST", body: "{}" }),
   duplicates: (id: string) => request<DuplicateGroup>(`/assets/${id}/duplicates`),
   setFavorite: async (id: string, favorite: boolean) => {
     const body = await request<{ asset?: AssetView }>(`/assets/${id}/favorite`, { method: "POST", body: JSON.stringify({ favorite }) });

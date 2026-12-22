@@ -96,6 +96,13 @@ export class MemoryCatalog implements Catalog {
     return updated;
   }
 
+  async purge(asset: Asset): Promise<void> {
+    if (this.hashes.get(asset.sha256)?.assetId === asset.id) this.hashes.delete(asset.sha256);
+    const perceptual = asset.perceptualHash;
+    if (perceptual && this.perceptualHashes.get(perceptual)?.assetId === asset.id) this.perceptualHashes.delete(perceptual);
+    this.assets.delete(asset.id);
+  }
+
   async setFavorite(id: string, favorite: boolean): Promise<Asset | null> {
     const asset = this.assets.get(id);
     if (!asset) return null;

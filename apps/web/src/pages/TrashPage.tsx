@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { AssetView } from "@photovault/shared";
 import { api } from "../api";
+import { DeleteForeverSheet } from "../components/DeleteForeverSheet";
 import { TileGrid, useSelection } from "../components/Tiles";
 import { useOpenViewer } from "../components/useOpenViewer";
 import { errorMessage, plural } from "../format";
@@ -14,6 +15,7 @@ export function TrashPage() {
   const [items, setItems] = useState<AssetView[] | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState<string[] | null>(null);
 
   useEffect(() => {
     loadAllTrash()
@@ -54,7 +56,7 @@ export function TrashPage() {
           <button className="text-btn" type="button" disabled={!items?.length} onClick={() => selection.start()}>Select</button>
         )}
       </div>
-      <p className="subtitle">Nothing here is gone for good. Open an item to look at it, or select items to put them back in your library.</p>
+      <p className="subtitle">Items stay here until you restore them or delete them forever. Open one to look at it, or select several at once.</p>
       {error ? <p className="error-copy">{error}</p> : null}
       {items?.length ? (
         <>
@@ -71,7 +73,20 @@ export function TrashPage() {
           <button type="button" disabled={busy || !selection.ids.size} onClick={restoreSelected}>
             {selection.ids.size ? `Restore ${plural(selection.ids.size, "item")}` : "Restore"}
           </button>
+          <button className="danger" type="button" disabled={busy || !selection.ids.size} onClick={() => setDeleting([...selection.ids])}>
+            Delete forever
+          </button>
         </div>
+      ) : null}
+      {deleting ? (
+        <DeleteForeverSheet
+          ids={deleting}
+          onClose={() => setDeleting(null)}
+          onDeleted={() => {
+            setDeleting(null);
+            selection.clear();
+          }}
+        />
       ) : null}
     </div>
   );

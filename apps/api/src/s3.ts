@@ -2,8 +2,10 @@ import {
   AbortMultipartUploadCommand,
   CompleteMultipartUploadCommand,
   CreateMultipartUploadCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectVersionsCommand,
   ListPartsCommand,
   S3Client,
   UploadPartCommand,
@@ -25,9 +27,20 @@ export interface ObjectStore {
   presignGet(key: string, expiresSeconds?: number): Promise<string>;
   presignDerivedGet(key: string, expiresSeconds?: number): Promise<string>;
   exists(key: string): Promise<boolean>;
+  /** Erases an asset's original and everything generated from it, including old versions. Cannot be undone. */
+  purge(assetId: string, originalKey: string): Promise<void>;
   getBytes?(key: string): Promise<Buffer | null>;
   putBytes?(key: string, body: Buffer, contentType: string): Promise<void>;
   putPartBytes?(uploadId: string, partNumber: number, body: Buffer): Promise<string>;
+}
+
+const derivedPrefix = (assetId: string) => `derived/${assetId}/`;
+
+/** The last check before anything is erased: the key has to belong to this asset. */
+function assertOwnKey(assetId: string, key: string): void {
+  if (!/^[\w-]{8,}$/.test(assetId) || !key.startsWith("originals/") || !key.includes(`/${assetId}.`)) {
+    throw new Error("Refusing to delete a file that does not belong to this item");
+  }
 }
 
 export class AwsObjectStore implements ObjectStore {
@@ -120,6 +133,32 @@ export class AwsObjectStore implements ObjectStore {
       return false;
     }
   }
+
+  async purge(assetId: string, originalKey: string): Promise<void> {
+    assertOwnKey(assetId, originalKey);
+    if (!this.derivedBucket) throw new Error("Derived bucket is not configured");
+    // The original goes last, so a failure part way through still leaves the photo itself.
+    await this.eraseVersions(this.derivedBucket, derivedPrefix(assetId), () => true);
+    await this.eraseVersions(this.bucket, originalKey, (key) => key === originalKey);
+  }
+
+  private async eraseVersions(bucket: string, prefix: string, matches: (key: string) => boolean): Promise<void> {
+    let KeyMarker: string | undefined;
+    let VersionIdMarker: string | undefined;
+    do {
+      const page = await this.client.send(new ListObjectVersionsCommand({ Bucket: bucket, Prefix: prefix, KeyMarker, VersionIdMarker }));
+      const Objects = [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])]
+        .filter((item) => item.Key && item.VersionId && matches(item.Key))
+        .map(({ Key, VersionId }) => ({ Key, VersionId }));
+      if (Objects.length) {
+        const result = await this.client.send(new DeleteObjectsCommand({ Bucket: bucket, Delete: { Objects, Quiet: true } }));
+        // S3 reports per-file failures in a successful response.
+        if (result.Errors?.length) throw new Error(`Could not delete stored files (${result.Errors[0].Code ?? "unknown error"})`);
+      }
+      KeyMarker = page.IsTruncated ? page.NextKeyMarker : undefined;
+      VersionIdMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined;
+    } while (KeyMarker);
+  }
 }
 
 export class MemoryObjectStore implements ObjectStore {
@@ -200,6 +239,15 @@ export class MemoryObjectStore implements ObjectStore {
   async putBytes(key: string, body: Buffer, contentType: string): Promise<void> {
     this.files.set(key, { body, contentType });
     this.completed.add(key);
+  }
+
+  async purge(assetId: string, originalKey: string): Promise<void> {
+    assertOwnKey(assetId, originalKey);
+    for (const key of [...this.files.keys(), ...this.completed]) {
+      if (key !== originalKey && !key.startsWith(derivedPrefix(assetId))) continue;
+      this.files.delete(key);
+      this.completed.delete(key);
+    }
   }
 
   getFile(key: string): { body: Buffer; contentType: string } | null {

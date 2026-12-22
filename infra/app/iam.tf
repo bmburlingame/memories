@@ -1,4 +1,4 @@
-# Break-glass is the only principal allowed to delete originals or backup versions.
+# Break-glass is the only principal allowed to delete backup versions.
 # App MFA is off; this AWS role still requires MFA.
 data "aws_iam_policy_document" "break_glass_assume" {
   statement {
@@ -48,7 +48,8 @@ resource "aws_iam_role_policy" "break_glass" {
   policy = data.aws_iam_policy_document.break_glass.json
 }
 
-# API role: multipart write/read originals, never delete.
+# API role: multipart write/read originals. It can erase object versions for "Delete forever" in Trash,
+# but has no access to the backup bucket.
 data "aws_iam_policy_document" "lambda_assume" {
   statement {
     actions = ["sts:AssumeRole"]
@@ -122,6 +123,30 @@ data "aws_iam_policy_document" "api" {
       aws_dynamodb_table.vault.arn,
       "${aws_dynamodb_table.vault.arn}/index/*",
     ]
+  }
+
+  statement {
+    sid     = "PurgeTrashedMedia"
+    actions = ["s3:DeleteObjectVersion"]
+    resources = [
+      "${aws_s3_bucket.originals.arn}/originals/*",
+      "${aws_s3_bucket.derived.arn}/derived/*",
+    ]
+  }
+
+  statement {
+    sid     = "FindVersionsToPurge"
+    actions = ["s3:ListBucketVersions"]
+    resources = [
+      aws_s3_bucket.originals.arn,
+      aws_s3_bucket.derived.arn,
+    ]
+  }
+
+  statement {
+    sid       = "PurgeFaceSignatures"
+    actions   = ["rekognition:DeleteFaces"]
+    resources = [aws_rekognition_collection.faces.arn]
   }
 
   statement {

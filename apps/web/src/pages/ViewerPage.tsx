@@ -4,6 +4,7 @@ import type { AssetFace, AssetView, Person, ScanLabel } from "@photovault/shared
 import { api } from "../api";
 import { AlbumsGlyph, BackGlyph, CloseGlyph, ForwardGlyph, HeartGlyph, InfoGlyph, MoreGlyph, RestoreGlyph, ShareGlyph, TrashGlyph } from "../components/Glyphs";
 import { FaceCrop } from "../components/FaceCrop";
+import { DeleteForeverSheet } from "../components/DeleteForeverSheet";
 import { NameSheet } from "../components/NameSheet";
 import { Sheet } from "../components/Sheet";
 import { AssetImage } from "../components/Tiles";
@@ -117,6 +118,7 @@ export function ViewerPage() {
   const [namingFace, setNamingFace] = useState<AssetFace | null>(null);
   const [zoomed, setZoomed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [purging, setPurging] = useState(false);
   const touchX = useRef<number | null>(null);
   const activeThumb = useRef<HTMLButtonElement>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
@@ -313,7 +315,9 @@ export function ViewerPage() {
           <ShareGlyph />
         </Tool>
         <Tool label="Info" onClick={() => setSheet("info")}><InfoGlyph /></Tool>
-        {inTrash ? null : (
+        {inTrash ? (
+          <Tool label="Delete forever" danger disabled={busy} onClick={() => setPurging(true)}><TrashGlyph /></Tool>
+        ) : (
           <Tool
             label="Delete"
             danger
@@ -327,6 +331,7 @@ export function ViewerPage() {
           </Tool>
         )}
       </div>
+      {purging ? <DeleteForeverSheet ids={[asset.id]} onClose={() => setPurging(false)} onDeleted={close} /> : null}
       {sheet === "info" ? (
         <InfoSheet
           asset={asset}

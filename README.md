@@ -11,7 +11,7 @@ The web app stays at https://dbiyqheqrj3oo.cloudfront.net. The mobile app talks 
 - Upload from the mobile app
 - Trash and duplicate review on the web app
 - People on the web app: faces found by the scan are grouped, and a name applies to matching photos now and later
-- Soft delete only. Originals stay in S3. There is no permanent-delete control
+- Delete moves items to Trash. On the web app, Trash can also delete them forever; the locked backup copy is kept
 - Processing placeholders on the timeline until a thumbnail exists
 - Uploads are scanned for labels, objects, and text. Local review uses a labeled development scan; deployed processing uses Amazon Rekognition
 - Exact and near-duplicate uploads are stored, linked to a canonical image, and hidden from the timeline
@@ -96,7 +96,7 @@ The password must be at least 10 characters and include uppercase, lowercase, a 
 
 ## Break-glass
 
-Application roles cannot delete originals or backup versions. The originals and backup bucket policies deny `s3:DeleteObject` and `s3:DeleteObjectVersion` to every principal except `photovault-break-glass`.
+Application roles cannot delete backup versions. The backup bucket policy denies `s3:DeleteObject` and `s3:DeleteObjectVersion` to every principal except `photovault-break-glass`. On the originals bucket, only the API role and break-glass can erase object versions, and the API does so only for items already in Trash.
 
 That role:
 
@@ -123,3 +123,4 @@ Delete-marker replication is off, so hiding or versioning accidents on the live 
 - Backup: separate Terraform root, Object Lock, Deep Archive, cross-region replication
 - Derived: thumbs, previews, posters, proxies. Regenerable. Not backed up
 - App delete sets `deletedAt` and rewrites listing keys from `LIVE#…` to `TRASH#…`. S3 is untouched
+- "Delete forever" erases every version of the original and derived files, the face signatures, and the catalog rows. The backup copy stays under Object Lock, does not expire, and can only be removed with break-glass. DynamoDB point-in-time recovery holds the old rows for up to 35 days

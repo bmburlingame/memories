@@ -1,5 +1,5 @@
 # -----------------------------------------------------------------------------
-# Originals: versioned, Intelligent-Tiering, never deleted by app roles
+# Originals: versioned, Intelligent-Tiering. Only the API role ("Delete forever") and break-glass can erase them
 # -----------------------------------------------------------------------------
 resource "aws_s3_bucket" "originals" {
   bucket = local.originals_bucket
@@ -97,15 +97,28 @@ data "aws_iam_policy_document" "originals" {
       type        = "*"
       identifiers = ["*"]
     }
-    actions = [
-      "s3:DeleteObject",
-      "s3:DeleteObjectVersion",
-    ]
+    actions   = ["s3:DeleteObject"]
     resources = ["${aws_s3_bucket.originals.arn}/*"]
     condition {
       test     = "ArnNotEquals"
       variable = "aws:PrincipalArn"
       values   = [local.break_glass_arn]
+    }
+  }
+
+  statement {
+    sid    = "DenyDeleteVersionExceptApiAndBreakGlass"
+    effect = "Deny"
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    actions   = ["s3:DeleteObjectVersion"]
+    resources = ["${aws_s3_bucket.originals.arn}/*"]
+    condition {
+      test     = "ArnNotEquals"
+      variable = "aws:PrincipalArn"
+      values   = [local.break_glass_arn, aws_iam_role.api.arn]
     }
   }
 }

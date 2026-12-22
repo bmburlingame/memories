@@ -43,6 +43,14 @@ export interface HttpResponse {
   cookies?: string[];
 }
 
+/** A photo this new may still be going through the scanner, which would write it back after it was erased. */
+const SCAN_WINDOW_MS = 60 * 60 * 1000;
+
+function isBeingScanned(asset: Asset): boolean {
+  return (asset.status === "processing" || asset.enrichStatus === "pending")
+    && Date.now() - Date.parse(asset.uploadedAt) < SCAN_WINDOW_MS;
+}
+
 function nameFrom(body: unknown): string {
   return String((body as { name?: string })?.name ?? "").trim().slice(0, 100);
 }
@@ -53,6 +61,8 @@ export class VaultApp {
     private readonly store: ObjectStore,
     private readonly config: AppConfig,
     private readonly people = new PeopleStore(new MemoryRows()),
+    /** Erases face signatures held by the recognition service. */
+    private readonly eraseFaces: (faceIds: string[]) => Promise<void> = async () => undefined,
   ) {}
 
   async handle(req: HttpRequest): Promise<HttpResponse> {
@@ -85,6 +95,8 @@ export class VaultApp {
     if (req.method === "POST" && del) return this.deleteAsset(del[1]);
     const restore = path.match(/\/assets\/([^/]+)\/restore$/);
     if (req.method === "POST" && restore) return this.restoreAsset(restore[1]);
+    const purge = path.match(/\/assets\/([^/]+)\/purge$/);
+    if (req.method === "POST" && purge) return this.purgeAsset(purge[1]);
     const favorite = path.match(/\/assets\/([^/]+)\/favorite$/);
     if (req.method === "POST" && favorite) return this.setFavorite(favorite[1], req.body);
     const folderMove = path.match(/\/assets\/([^/]+)\/folder$/);
@@ -286,6 +298,27 @@ export class VaultApp {
     const asset = await this.catalog.restore(id);
     if (!asset) return { status: 404, body: { error: "not found" } };
     return { status: 200, body: { asset: this.toView(await rejoinDuplicateGroup(this.catalog, asset)) } };
+  }
+
+  /** Permanent, so it only works on items already in Trash. Safe to repeat if it fails part way. */
+  private async purgeAsset(id: string): Promise<HttpResponse> {
+    const asset = await this.catalog.getAsset(id);
+    if (!asset) return { status: 404, body: { error: "not found" } };
+    if (!asset.deletedAt) return { status: 409, body: { error: "Move this item to Trash first." } };
+    if (isBeingScanned(asset)) return { status: 409, body: { error: "This item is still being scanned. Try again in a few minutes." } };
+
+    // Copies still in the library must not be left pointing at a photo that no longer exists.
+    const copies = await this.catalog.listDuplicates(id);
+    if (copies.some((copy) => !copy.deletedAt)) await promoteDuplicateIfNeeded(this.catalog, { ...asset, hasDuplicates: true });
+
+    await this.store.purge(asset.id, asset.originalKey);
+    const faceIds = (asset.faces ?? []).map((face) => face.id);
+    if (faceIds.length) {
+      await this.eraseFaces(faceIds);
+      await this.people.forgetFaces(faceIds);
+    }
+    await this.catalog.purge(asset);
+    return { status: 200, body: { ok: true } };
   }
 
   private async setFavorite(id: string, body: unknown): Promise<HttpResponse> {
