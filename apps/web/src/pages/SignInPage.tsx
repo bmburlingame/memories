@@ -1,11 +1,12 @@
 import { FormEvent, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { signIn } from "../auth";
 import { api } from "../api";
 import { config } from "../config";
 
 export function SignInPage() {
   const navigate = useNavigate();
+  const expired = useSearchParams()[0].has("expired");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -31,6 +32,7 @@ export function SignInPage() {
       <form className="card" onSubmit={onSubmit}>
         <h1>Photo Vault</h1>
         <p className="muted">Private library. Sign in with the account created for you.</p>
+        {expired && <p className="muted">Your session ended. Sign in again to continue.</p>}
         {config.authMode === "local" && <p className="muted">Local review mode: any email and password will open the vault.</p>}
         <label className="field">
           Email

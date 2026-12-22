@@ -38,7 +38,42 @@ export async function signIn(email: string, password: string): Promise<void> {
   });
 }
 
+let renewal: Promise<string | null> | null = null;
+
+/**
+ * Swaps an expired token for a new one, without asking for the password again.
+ * Returns null when signing in again is the only way forward; throws if Cognito could not be reached.
+ */
+export function renewToken(): Promise<string | null> {
+  // Several requests usually fail together; they all wait for one renewal.
+  renewal ??= requestNewToken().finally(() => { renewal = null; });
+  return renewal;
+}
+
+async function requestNewToken(): Promise<string | null> {
+  if (config.authMode === "local") return null;
+  const { CognitoUserPool } = await import("amazon-cognito-identity-js");
+  const user = new CognitoUserPool({ UserPoolId: config.userPoolId, ClientId: config.clientId }).getCurrentUser();
+  if (!user) return null;
+  const token = await new Promise<string | null>((resolve, reject) => {
+    // Renews with the saved refresh token when the current one has expired.
+    user.getSession((error: (Error & { code?: string }) | null, session: { getIdToken(): { getJwtToken(): string } } | null) => {
+      if (session) resolve(session.getIdToken().getJwtToken());
+      else if (error?.code && error.code !== "NotAuthorizedException") reject(error);
+      else resolve(null);
+    });
+  });
+  // Signing out while this was running must stay signed out.
+  if (!token || !getToken()) return null;
+  sessionStorage.setItem(TOKEN_KEY, token);
+  return token;
+}
+
 export function signOut(): void {
+  // The refresh token can sign back in for 30 days, so it goes too.
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith(`CognitoIdentityServiceProvider.${config.clientId}.`)) localStorage.removeItem(key);
+  }
   sessionStorage.removeItem(TOKEN_KEY);
   sessionStorage.removeItem(EMAIL_KEY);
   sessionStorage.removeItem("photovault.local");
